@@ -19,7 +19,7 @@ from custom_components.pentair_cloud.relay import RELAY_1
 from custom_components.pentair_cloud.relay_control import DATA_RELAYS, async_set_relay
 from homeassistant.const import ATTR_ENTITY_ID
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 
 from tests.conftest import (
@@ -150,16 +150,44 @@ async def test_nothing_is_sent_when_already_there(
     assert client.writes == []
 
 
+# A refusal the user can act on (the relay's own schedule keeps it on) is a
+# ServiceValidationError, which Home Assistant reports as a validation error
+# rather than a failure. A refusal caused by the device's state stays a plain
+# HomeAssistantError.
 @pytest.mark.parametrize(
-    ("read", "service", "now", "match"),
+    ("read", "service", "now", "match", "error"),
     [
-        (fields("3", "7"), "turn_off", INSIDE, "schedule is active"),
-        (fields("2", "0"), "turn_off", INSIDE, "schedule is active"),
-        (fields("3", "7"), "turn_off", 9000 - 30, "schedule starts in"),
-        (fields("3", "7", start=None), "turn_off", OUTSIDE, "schedule can't be read"),
-        (fields("4", "0"), "turn_on", OUTSIDE, "mode 4"),
-        (fields("4", "0"), "turn_off", OUTSIDE, "mode 4"),
-        (fields("2", None), "turn_on", OUTSIDE, "can't be read"),
+        (
+            fields("3", "7"),
+            "turn_off",
+            INSIDE,
+            "schedule is active",
+            ServiceValidationError,
+        ),
+        (
+            fields("2", "0"),
+            "turn_off",
+            INSIDE,
+            "schedule is active",
+            ServiceValidationError,
+        ),
+        (
+            fields("3", "7"),
+            "turn_off",
+            9000 - 30,
+            "schedule starts in",
+            ServiceValidationError,
+        ),
+        (
+            fields("3", "7", start=None),
+            "turn_off",
+            OUTSIDE,
+            "schedule can't be read",
+            HomeAssistantError,
+        ),
+        (fields("4", "0"), "turn_on", OUTSIDE, "mode 4", HomeAssistantError),
+        (fields("4", "0"), "turn_off", OUTSIDE, "mode 4", HomeAssistantError),
+        (fields("2", None), "turn_on", OUTSIDE, "can't be read", HomeAssistantError),
     ],
 )
 async def test_refusals_send_nothing(
@@ -170,14 +198,38 @@ async def test_refusals_send_nothing(
     service: str,
     now: int,
     match: str,
+    error: type[HomeAssistantError],
 ) -> None:
     await setup_integration(hass, client)
     relay_env["now"] = now
     client.script(read)
-    with pytest.raises(HomeAssistantError, match=match):
+    with pytest.raises(HomeAssistantError, match=match) as raised:
         await async_set_relay(
             hass, _coordinator(hass), RELAY_1, service == "turn_on", **FAST
         )
+    assert type(raised.value) is error
+    assert client.writes == []
+    assert _state(hass).unconfirmed is None
+
+
+class _ClientWithoutWrites(FakeIntelliConnect):
+    """pypentair older than 0.6.0, which has no update_device."""
+
+    def __getattribute__(self, name: str) -> Any:
+        if name == "update_device":
+            raise AttributeError(name)
+        return super().__getattribute__(name)
+
+
+async def test_pypentair_without_writes_sends_nothing(hass: HomeAssistant) -> None:
+    # Seen live: an older pypentair still loaded in Home Assistant's process.
+    # Nothing can have been sent, so no write may be remembered as pending.
+    client = _ClientWithoutWrites(fields("2", "0"))
+    await setup_integration(hass, client)
+    with pytest.raises(HomeAssistantError, match="pypentair") as raised:
+        await async_set_relay(hass, _coordinator(hass), RELAY_1, True, **FAST)
+    assert "nothing sent" in str(raised.value)
+    assert type(raised.value) is HomeAssistantError
     assert client.writes == []
     assert _state(hass).unconfirmed is None
 

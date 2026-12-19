@@ -13,7 +13,7 @@ import requests
 
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.util.hass_dict import HassKey
 
 from .const import DOMAIN
@@ -256,7 +256,11 @@ async def _async_command(
     if planned.action == "noop":
         return
     if planned.action == "refuse":
-        raise HomeAssistantError(f"{prefix}: {planned.reason}, nothing sent")
+        # A refusal the user can act on (the schedule keeps the relay on) is
+        # reported as a validation error rather than a failure. One caused by
+        # the device's state is a failure.
+        error = ServiceValidationError if planned.by_schedule else HomeAssistantError
+        raise error(f"{prefix}: {planned.reason}, nothing sent")
 
     sent = planned.action == "write"
     unclear: str | None = None
@@ -287,6 +291,14 @@ async def _async_command(
     written: int | None = None
     if sent and not _is_current(coordinator):
         raise HomeAssistantError(f"{prefix}: the integration reloaded, nothing sent")
+    if sent and not callable(getattr(coordinator.api, "update_device", None)):
+        # An older pypentair can still be loaded in Home Assistant's process,
+        # after the integration was updated without a restart for example.
+        # Checked here so it is not mistaken for a write that may have applied.
+        raise HomeAssistantError(
+            f"{prefix}: the loaded pypentair can't write (0.6.0 or later is "
+            "needed; restart Home Assistant), nothing sent"
+        )
 
     may_apply = False
     is_confirmed = False

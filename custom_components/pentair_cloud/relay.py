@@ -80,6 +80,8 @@ class Plan:
     # write and verify: the output that confirms the command
     expect_on: bool | None = None
     reason: str = ""
+    # refuse: the relay's own schedule is the reason, which the user can change
+    by_schedule: bool = False
 
 
 def field_value(fields: Any, key: str) -> str | None:
@@ -218,7 +220,11 @@ def _plan(relay: Relay, fields: Any, want_on: bool, now: int) -> Plan:
     if blocker := _off_blocker(relay, fields, now, PLAN_MARGIN):
         # Refused even if the output reads off, as the schedule may be about
         # to turn it on
-        return Plan("refuse", reason=blocker)
+        return Plan(
+            "refuse",
+            reason=blocker,
+            by_schedule=in_window(relay, fields, now) is not None,
+        )
     if mode == MODE_ON:
         return Plan("write", mode=MODE_SCHEDULE, expect_on=False)
     if on:
