@@ -36,6 +36,9 @@
       "last_report": { "name": "Last report" },
       "motor_speed": { "name": "Motor speed" },
       "salt_level": { "name": "Salt level" }
+    },
+    "switch": {
+      "relay1": { "name": "Relay 1" }
     }
   }
 }
