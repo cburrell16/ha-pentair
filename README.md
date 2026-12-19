@@ -72,7 +72,7 @@ A command waits for the IntelliConnect to report the new state, which usually ta
 
 Nothing is sent while the device is offline, has not reported for three minutes, or is in a mode the integration doesn't know. In the first two cases the switch is unavailable, and Home Assistant skips calls to an unavailable entity without an error.
 
-Commands compare the times of the device's reports with Home Assistant's clock, so that clock needs to be right. If it is a minute or more ahead, commands are sent but never confirmed.
+Commands compare the times of the device's reports with Home Assistant's clock, so that clock needs to be right. If it is ahead, confirmation takes that much longer and reports look older than they are. Keep it within a minute: from about one to two minutes ahead, depending on how often the device reports, commands can time out unconfirmed and the switch can show unavailable. From two and a half minutes ahead commands always time out, and from three the switch is always unavailable. While it is unavailable, nothing is sent.
 
 ---
 

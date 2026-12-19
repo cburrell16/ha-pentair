@@ -272,9 +272,9 @@ async def _async_command(
     # A write must also be confirmed by a report dated after it was sent, by
     # Home Assistant's clock. That rules out a report made before the write
     # that reached Pentair late. If Home Assistant's clock runs ahead of
-    # Pentair's, confirming takes that much longer, and fails if it is ahead
-    # by about a minute or more. If it runs behind, the cutoff above still
-    # applies.
+    # Pentair's, confirming takes that much longer, and can fail from about
+    # one to two minutes ahead (see the README). If it runs behind, the cutoff
+    # above still applies.
     #
     # Known limits, both for a write made when the output already reads as
     # requested (turning on a relay whose schedule is about to end, say), as

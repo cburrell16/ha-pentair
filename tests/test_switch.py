@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterator
 from functools import partial
+import threading
 import time
 from typing import Any
 from unittest.mock import patch
@@ -12,6 +13,10 @@ from unittest.mock import patch
 from botocore.exceptions import ClientError
 from pypentair import PentairApiException, PentairAuthenticationError
 import pytest
+from pytest_homeassistant_custom_component.common import (
+    async_fire_time_changed,
+    async_fire_time_changed_exact,
+)
 import requests
 
 from custom_components.pentair_cloud import relay_control, switch
@@ -21,6 +26,7 @@ from homeassistant.const import ATTR_ENTITY_ID
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
+from homeassistant.util import dt as dt_util
 
 from tests.conftest import (
     INTELLICONNECT_ID,
@@ -77,6 +83,36 @@ def _new_state(hass: HomeAssistant) -> Any:
 def _coordinator(hass: HomeAssistant) -> Any:
     entry = hass.config_entries.async_entries("pentair_cloud")[0]
     return entry.runtime_data.device_coordinators[0]
+
+
+async def _until(check: Any, timeout: float = 5) -> None:
+    """Wait for a command to reach a phase, failing rather than hanging."""
+    deadline = time.monotonic() + timeout
+    while not check():
+        assert time.monotonic() < deadline, "the command never reached that phase"
+        await asyncio.sleep(0.01)
+
+
+def _track_reads_after_write(client: FakeIntelliConnect) -> threading.Event:
+    """Return an event set by the first device read after a write returns."""
+    waiting = threading.Event()
+    written = threading.Event()
+    accept, read = client.update_device, client.get_device
+
+    def write(device_id: str, values: dict[str, str]) -> Any:
+        result = accept(device_id, values)
+        written.set()
+        return result
+
+    def read_after(device_id: str) -> dict[str, Any]:
+        device = read(device_id)
+        if written.is_set():
+            waiting.set()
+        return device
+
+    client.update_device = write  # type: ignore[method-assign]
+    client.get_device = read_after  # type: ignore[method-assign]
+    return waiting
 
 
 async def test_switch_is_created(
@@ -492,7 +528,11 @@ async def test_report_from_before_the_write_does_not_clear_an_unconfirmed_write(
     assert client.writes == [{"ra0": "3"}]
 
 
-@pytest.mark.parametrize(("ahead_ms", "confirms"), [(5_000, True), (120_000, False)])
+@pytest.mark.parametrize(
+    ("ahead_ms", "confirms"),
+    # Confirming waits for a report that much newer (on the fake's clock)
+    [(5_000, True), (60_000, True), (120_000, False)],
+)
 async def test_home_assistant_clock_ahead_of_pentair(
     hass: HomeAssistant,
     client: FakeIntelliConnect,
@@ -504,8 +544,15 @@ async def test_home_assistant_clock_ahead_of_pentair(
     await setup_integration(hass, client)
     relay_env["skew_ms"] = ahead_ms
     client.script(fields("2", "0"), fields("3", "7"))
+    # The fake's clock gains a second a read, at most 100 reads a second
+    # here: room to confirm when it should, too few reads when it shouldn't
     command = async_set_relay(
-        hass, _coordinator(hass), RELAY_1, True, verify_timeout=1, verify_interval=0.01
+        hass,
+        _coordinator(hass),
+        RELAY_1,
+        True,
+        verify_timeout=5 if confirms else 1,
+        verify_interval=0.01,
     )
     if confirms:
         reads = client.read_count
@@ -613,9 +660,12 @@ async def test_cancelled_caller_does_not_free_the_relay(
     order: list[str] = []
     accept = client.update_device
 
+    started, release = threading.Event(), threading.Event()
+
     def slow(device_id: str, written: dict[str, str]) -> Any:
         order.append(f"write {written['ra0']} started")
-        time.sleep(0.3)
+        started.set()
+        assert release.wait(5)
         order.append(f"write {written['ra0']} ended")
         return accept(device_id, written)
 
@@ -623,8 +673,9 @@ async def test_cancelled_caller_does_not_free_the_relay(
     on = hass.async_create_task(
         async_set_relay(hass, coordinator, RELAY_1, True, **FAST)
     )
-    await asyncio.sleep(0.1)
+    await _until(started.is_set)  # cancel during the write, not before it
     on.cancel()
+    release.set()
     with pytest.raises(asyncio.CancelledError):
         await on
     try:
@@ -651,12 +702,12 @@ async def test_cancelling_a_queued_command_sends_nothing(
     queued = hass.async_create_task(
         async_set_relay(hass, _coordinator(hass), RELAY_1, True, **FAST)
     )
-    await asyncio.sleep(0.05)
+    await _until(lambda: state.lock._waiters)  # it is waiting for the lock
     queued.cancel()
     with pytest.raises(asyncio.CancelledError):
         await queued
     state.lock.release()
-    await asyncio.sleep(0.05)
+    await hass.async_block_till_done()
     assert client.writes == []
     assert not state.lock.locked()
 
@@ -701,12 +752,13 @@ async def test_reload_while_waiting(
     entry = await setup_integration(hass, client)
     old = _coordinator(hass)
     client.script(fields("2", "0"))  # the on never shows up
+    waiting = _track_reads_after_write(client)
     command = hass.async_create_task(
         async_set_relay(
             hass, old, RELAY_1, True, verify_timeout=5, verify_interval=0.05
         )
     )
-    await asyncio.sleep(0.2)
+    await _until(waiting.is_set)
     assert client.writes == [{"ra0": "3"}]
     with patch("custom_components.pentair_cloud.Pentair", return_value=client):
         assert await hass.config_entries.async_reload(entry.entry_id)
@@ -733,8 +785,11 @@ async def test_command_cancelled_during_the_write_is_remembered(
     order: list[str] = []
     accept = client.update_device
 
+    started, release = threading.Event(), threading.Event()
+
     def slow(device_id: str, written: dict[str, str]) -> Any:
-        time.sleep(0.3)
+        started.set()
+        assert release.wait(5)
         order.append(f"write {written['ra0']} ended")
         return accept(device_id, written)
 
@@ -744,8 +799,9 @@ async def test_command_cancelled_during_the_write_is_remembered(
             hass, _coordinator(hass), RELAY_1, _new_state(hass), True, 0.3, 0.01
         )
     )
-    await asyncio.sleep(0.1)
+    await _until(started.is_set)  # cancel during the write, not the read
     command.cancel()
+    release.set()
     with pytest.raises(asyncio.CancelledError):
         await command
     # The command only ended once the write had, and the write is remembered
@@ -762,12 +818,13 @@ async def test_command_cancelled_while_waiting_is_remembered(
     hass: HomeAssistant, client: FakeIntelliConnect
 ) -> None:
     await setup_integration(hass, client)
+    waiting = _track_reads_after_write(client)
     command = hass.async_create_task(
         relay_control._async_command(
             hass, _coordinator(hass), RELAY_1, _new_state(hass), True, 5, 0.05
         )
     )
-    await asyncio.sleep(0.2)
+    await _until(waiting.is_set)
     assert client.writes == [{"ra0": "3"}]
     command.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -799,9 +856,11 @@ async def test_reload_during_the_wait_stops_it(
     client.script(fields("2", "0"), fields("3", "7"))
     read = client.get_device
     block = True
+    blocked = threading.Event()
 
     def not_yet(device_id: str) -> dict[str, Any]:
         if block and client.writes:
+            blocked.set()
             raise requests.ConnectionError("down")
         return read(device_id)
 
@@ -811,7 +870,7 @@ async def test_reload_during_the_wait_stops_it(
             hass, old, RELAY_1, True, verify_timeout=5, verify_interval=0.05
         )
     )
-    await asyncio.sleep(0.2)
+    await _until(blocked.is_set)  # it is waiting, with its reads failing
     assert client.writes == [{"ra0": "3"}]
     block = False
     with patch("custom_components.pentair_cloud.Pentair", return_value=client):
@@ -870,3 +929,148 @@ async def test_calls_on_an_unavailable_switch_are_skipped_by_home_assistant(
     assert hass.states.get(ENTITY).state == "unavailable"
     await _call(hass, "turn_on")
     assert client.writes == []
+
+
+async def test_switch_goes_unavailable_when_its_report_goes_stale(
+    hass: HomeAssistant, client: FakeIntelliConnect
+) -> None:
+    """Without waiting for a poll, which can be 30 seconds away."""
+    await setup_integration(hass, client)
+    coordinator = _coordinator(hass)
+    # No polls: only the switch's own refresh can change its state. The fake's
+    # clock is what time.time() reads here, so timers are fired explicitly
+    coordinator.update_interval = None
+    coordinator._unschedule_refresh()
+    client.reports = False
+    delivered = client._delivered
+    assert delivered is not None
+    assert hass.states.get(ENTITY).state == "off"
+
+    # At the limit it is still available, as commands still act then
+    client.clock_ms = delivered + 180_000
+    async_fire_time_changed_exact(
+        hass, dt_util.utc_from_timestamp(delivered / 1000 + 180), fire_all=True
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get(ENTITY).state == "off"
+
+    # Within a moment of commands starting to refuse
+    client.clock_ms = delivered + 180_011
+    async_fire_time_changed_exact(
+        hass, dt_util.utc_from_timestamp(delivered / 1000 + 180.011), fire_all=True
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get(ENTITY).state == "unavailable"
+
+
+async def test_report_time_from_the_far_future_does_not_break_the_switch(
+    hass: HomeAssistant, client: FakeIntelliConnect
+) -> None:
+    """Too far ahead for a datetime, yet a finite number the device could send."""
+    client._delivered = 1_800_000_000_000_000
+    client.reports = False
+    await setup_integration(hass, client)
+    assert hass.states.get(ENTITY) is not None
+    await (
+        hass.config_entries.async_entries("pentair_cloud")[0]
+        .runtime_data.device_coordinators[0]
+        .async_refresh()
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get(ENTITY).state != "unavailable"
+
+
+async def test_a_new_report_moves_the_stale_refresh(
+    hass: HomeAssistant, client: FakeIntelliConnect
+) -> None:
+    """Staleness follows the newest report, not the one at setup."""
+    await setup_integration(hass, client)
+    coordinator = _coordinator(hass)
+    coordinator.update_interval = None
+    coordinator._unschedule_refresh()
+    first = client._delivered
+    assert first is not None
+
+    # A report 100 seconds later arrives with a refresh
+    client.clock_ms = first + 99_000
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    second = client._delivered
+    assert second == first + 100_000
+    client.reports = False
+
+    # The first report's limit passes: still available
+    client.clock_ms = first + 182_000
+    async_fire_time_changed(
+        hass, dt_util.utc_from_timestamp(first / 1000 + 182), fire_all=True
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get(ENTITY).state == "off"
+
+    # The second one's does: unavailable, without a poll
+    client.clock_ms = second + 182_000
+    async_fire_time_changed(
+        hass, dt_util.utc_from_timestamp(second / 1000 + 182), fire_all=True
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get(ENTITY).state == "unavailable"
+
+
+async def test_report_dated_ahead_still_goes_stale_without_a_poll(
+    hass: HomeAssistant, client: FakeIntelliConnect
+) -> None:
+    """A report a minute in the future is checked again until it is stale."""
+    await setup_integration(hass, client)
+    coordinator = _coordinator(hass)
+    coordinator.update_interval = None
+    coordinator._unschedule_refresh()
+    client.clock_ms += 1000
+    client._delivered = client.clock_ms + 60_000  # dated a minute ahead
+    client.reports = False
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    now = client.clock_ms
+    delivered = client._delivered
+
+    # The capped check, a stale limit from now: still fresh
+    client.clock_ms = now + 181_000
+    async_fire_time_changed(
+        hass, dt_util.utc_from_timestamp(now / 1000 + 181), fire_all=True
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get(ENTITY).state == "off"
+
+    # The report's own limit: unavailable
+    client.clock_ms = delivered + 181_000
+    async_fire_time_changed(
+        hass, dt_util.utc_from_timestamp(delivered / 1000 + 181), fire_all=True
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get(ENTITY).state == "unavailable"
+
+
+async def test_device_that_comes_online_later_goes_stale_without_a_poll(
+    hass: HomeAssistant, client: FakeIntelliConnect
+) -> None:
+    """With no report at setup there is no check until one arrives."""
+    client.online = False
+    await setup_integration(hass, client)
+    coordinator = _coordinator(hass)
+    coordinator.update_interval = None
+    coordinator._unschedule_refresh()
+    assert hass.states.get(ENTITY).state == "unavailable"
+
+    client.online = True
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert hass.states.get(ENTITY).state == "off"
+    client.reports = False
+    delivered = client._delivered
+    assert delivered is not None
+
+    client.clock_ms = delivered + 180_011
+    async_fire_time_changed_exact(
+        hass, dt_util.utc_from_timestamp(delivered / 1000 + 180.011), fire_all=True
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get(ENTITY).state == "unavailable"

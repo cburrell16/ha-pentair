@@ -1,0 +1,5 @@
+# Tests: run `pytest` from the repository root after installing these.
+# pytest-homeassistant-custom-component pins the Home Assistant version it
+# tests against; 0.13.375 brings Home Assistant 2026.10.4.
+-r requirements.txt
+pytest-homeassistant-custom-component==0.13.375
