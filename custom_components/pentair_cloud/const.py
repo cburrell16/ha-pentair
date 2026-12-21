@@ -26,5 +26,7 @@ TO_REDACT: Final = {
     # IntelliFlo pump network details
     "s6",  # Wifi mac address
     "s23",  # SSID
+    # Softener network details
+    "s65",  # SSID
     *SECRET_FIELDS,
 }
