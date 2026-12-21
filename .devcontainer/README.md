@@ -29,12 +29,16 @@ _If you don't see this notification, open the command palette and select `Remote
 
 ### Running the tests
 
-Install `requirements_test.txt`, then run `pytest` from the repository root:
+Install the requirements and the Home Assistant test plugin, then run `pytest`
+from the repository root:
 
 ```
-python3 -m pip install -r requirements_test.txt
+python3 -m pip install -r requirements.txt pytest-homeassistant-custom-component
 pytest
 ```
+
+From Home Assistant 2026.11 the plugin is published as `pytest-homeassistant`
+instead; the tests import from either name.
 
 The test plugin pins the Home Assistant version it tests against, which can be
 older than the one the container installs, so use a separate virtual

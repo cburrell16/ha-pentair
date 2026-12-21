@@ -13,10 +13,17 @@ from unittest.mock import patch
 from botocore.exceptions import ClientError
 from pypentair import PentairApiException, PentairAuthenticationError
 import pytest
-from pytest_homeassistant_custom_component.common import (
-    async_fire_time_changed,
-    async_fire_time_changed_exact,
-)
+
+try:
+    from pytest_homeassistant.common import (
+        async_fire_time_changed,
+        async_fire_time_changed_exact,
+    )
+except ImportError:
+    from pytest_homeassistant_custom_component.common import (
+        async_fire_time_changed,
+        async_fire_time_changed_exact,
+    )
 import requests
 
 from custom_components.pentair_cloud import relay_control, switch
