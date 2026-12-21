@@ -432,6 +432,19 @@ async def test_lagging_output_is_waited_for_without_writing(
     assert not _state(hass).resend
 
 
+async def test_resend_is_kept_when_the_write_is_not_sent(
+    hass: HomeAssistant, client: FakeIntelliConnect
+) -> None:
+    await setup_integration(hass, client)
+    _new_state(hass).resend = True
+    client.script(fields("3", "0"))
+    client.write_error = requests.ConnectTimeout("no connection")
+
+    with pytest.raises(HomeAssistantError, match="nothing changed"):
+        await _call(hass, "turn_on")
+    assert _state(hass).resend
+
+
 async def test_device_must_report_after_the_write(
     hass: HomeAssistant, client: FakeIntelliConnect, relay_env: dict[str, int]
 ) -> None:

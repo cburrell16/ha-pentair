@@ -307,7 +307,6 @@ async def _async_command(
     is_confirmed = False
     try:
         if sent:
-            state.resend = False
             written = _now_ms()
             # For a write, the cutoff is the last report on the first read
             # after the write returned. That report may be older than the
@@ -321,6 +320,8 @@ async def _async_command(
             except _WriteNotApplied as err:
                 may_apply = False
                 raise HomeAssistantError(f"{prefix}: {err}, nothing changed") from err
+            # Sent, so from here an unconfirmed write is tracked instead
+            state.resend = False
 
         deadline = time.monotonic() + verify_timeout
         while True:
