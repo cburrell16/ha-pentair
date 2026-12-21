@@ -53,6 +53,9 @@ class RelayState:
     unconfirmed_since: int | None = None
     # When that write was sent, by Home Assistant's clock
     unconfirmed_written: int | None = None
+    # The relay didn't follow a mode that was already set, so the device may
+    # never have got it. The next command writes the mode again.
+    resend: bool = False
 
 
 DATA_RELAYS: HassKey[dict[tuple[str, int], RelayState]] = HassKey(f"{DOMAIN}_relays")
@@ -251,7 +254,7 @@ async def _async_command(
         device["fields"],
         want_on,
         _seconds_after_midnight_utc(),
-        pending=state.unconfirmed is not None,
+        pending=state.unconfirmed is not None or state.resend,
     )
     if planned.action == "noop":
         return
@@ -304,6 +307,7 @@ async def _async_command(
     is_confirmed = False
     try:
         if sent:
+            state.resend = False
             written = _now_ms()
             # For a write, the cutoff is the last report on the first read
             # after the write returned. That report may be older than the
@@ -354,9 +358,10 @@ async def _async_command(
             state.unconfirmed_written = written
 
     if not sent:
+        state.resend = True
         raise HomeAssistantError(
             f"{prefix}: nothing was sent as its mode was already set, but the relay "
-            "did not follow"
+            "did not follow. The next command will send it again"
         )
     detail = f" (Pentair's reply was unclear: {unclear})" if unclear else ""
     raise HomeAssistantError(

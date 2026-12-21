@@ -167,6 +167,17 @@ def test_pending_write_leaves_no_noop() -> None:
     assert planned.action == "refuse"
 
 
+def test_pending_write_keeps_the_schedule_on() -> None:
+    """Turning on while the schedule keeps it on rewrites schedule mode, not on."""
+    for output in ("7", "0"):  # would be a noop, then a verify
+        planned = r.plan(RELAY_1, fields("2", output), True, INSIDE, pending=True)
+        assert (planned.action, planned.mode, planned.expect_on) == (
+            "write",
+            r.MODE_SCHEDULE,
+            True,
+        )
+
+
 def test_confirmed_needs_mode_and_output() -> None:
     on = Plan("write", mode="3", expect_on=True)
     off = Plan("write", mode="2", expect_on=False)

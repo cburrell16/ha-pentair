@@ -423,6 +423,13 @@ async def test_lagging_output_is_waited_for_without_writing(
         await _call(hass, "turn_on")
     assert client.writes == []
     assert _state(hass).unconfirmed is None
+    assert _state(hass).resend
+
+    # The device may never have got the mode, so the next command sends it
+    client.script(fields("3", "0"), fields("3", "7"))
+    await _call(hass, "turn_on")
+    assert client.writes == [{"ra0": "3"}]
+    assert not _state(hass).resend
 
 
 async def test_device_must_report_after_the_write(

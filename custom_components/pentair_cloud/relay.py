@@ -44,7 +44,9 @@ DAY: Final = 86400
 # reported every 33 seconds on average, with 1 gap in 100 over 85 seconds and
 # the longest at 138 seconds.
 VERIFY_TIMEOUT: Final = 150
-VERIFY_INTERVAL: Final = 4
+# Reports come about every 33 seconds, so reading more often than this only
+# adds requests
+VERIFY_INTERVAL: Final = 10
 # Don't plan on a state the schedule is about to change: it would flip again
 # while the command is still waiting to be confirmed.
 PLAN_MARGIN: Final = VERIFY_TIMEOUT + 60
@@ -177,18 +179,21 @@ def plan(
     """Decide what to do for an on or off request.
 
     ``pending`` means an earlier write was sent but never confirmed by a device
-    report. It may still apply, and a mode that already shows it may only be
-    the cloud returning what was written. So while it is pending there is no
-    "nothing to do": the requested state is written and then confirmed.
+    report, or the relay didn't follow a mode that was already set. A mode the
+    cloud shows may then only be what was written, not what the device has. So
+    while it is pending there is no "nothing to do": the mode the plan relies
+    on is written again and then confirmed.
     """
     result = _plan(relay, fields, want_on, now)
     if pending and result.action in ("noop", "verify"):
-        # Turning off only gets this far when the schedule allows it
+        # Turning on keeps schedule mode when the schedule keeps the relay on,
+        # so it still turns off when the window ends. Turning off only gets
+        # this far when the schedule allows it.
         return Plan(
             "write",
-            mode=MODE_ON if want_on else MODE_SCHEDULE,
+            mode=field_value(fields, relay.mode) if want_on else MODE_SCHEDULE,
             expect_on=want_on,
-            reason="an earlier unconfirmed write may still apply",
+            reason="an earlier write may not have reached the device",
         )
     return result
 

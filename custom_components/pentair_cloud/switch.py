@@ -18,6 +18,9 @@ from .entity import PentairEntity
 from .relay import RELAY_1, STALE_REPORT, Relay, is_on, last_report, report_blocker
 from .relay_control import async_set_relay
 
+# Commands are serialized per relay in relay_control
+PARALLEL_UPDATES = 0
+
 
 @dataclass(frozen=True, kw_only=True)
 class PentairSwitchEntityDescription(SwitchEntityDescription):
