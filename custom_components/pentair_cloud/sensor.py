@@ -6,7 +6,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 import logging
-from typing import Any
+import math
+from typing import Any, Final
 
 from homeassistant.components.sensor import (
     DOMAIN as SENSOR_DOMAIN,
@@ -15,7 +16,13 @@ from homeassistant.components.sensor import (
     SensorEntityDescription,
     SensorStateClass,
 )
-from homeassistant.const import ATTR_ENTITY_ID, EntityCategory, UnitOfMass
+from homeassistant.const import (
+    ATTR_ENTITY_ID,
+    EntityCategory,
+    UnitOfMass,
+    UnitOfVolume,
+    UnitOfVolumeFlowRate,
+)
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
@@ -38,6 +45,113 @@ class PentairSensorEntityDescription(SensorEntityDescription):
     """Pentair sensor entity description."""
 
     value_fn: Callable[[dict], Any]
+
+
+# Fields whose meaning is known, by the name the device reports for them, as
+# their codes differ between device types. Softeners report volumes in US
+# gallons whatever units the Pentair account uses.
+KNOWN_FIELDS: Final[dict[str, SensorEntityDescription]] = {
+    description.key: description
+    for description in (
+        SensorEntityDescription(
+            key="volume_left",
+            translation_key="volume_left",
+            device_class=SensorDeviceClass.VOLUME_STORAGE,
+            state_class=SensorStateClass.MEASUREMENT,
+            native_unit_of_measurement=UnitOfVolume.GALLONS,
+        ),
+        SensorEntityDescription(
+            key="day_volume_used",
+            translation_key="day_volume_used",
+            device_class=SensorDeviceClass.WATER,
+            state_class=SensorStateClass.TOTAL_INCREASING,
+            native_unit_of_measurement=UnitOfVolume.GALLONS,
+        ),
+        SensorEntityDescription(
+            key="vol_used_4m_lastregen",
+            translation_key="vol_used_4m_lastregen",
+            device_class=SensorDeviceClass.WATER,
+            state_class=SensorStateClass.TOTAL_INCREASING,
+            native_unit_of_measurement=UnitOfVolume.GALLONS,
+        ),
+        SensorEntityDescription(
+            key="curr_flow_rate",
+            translation_key="curr_flow_rate",
+            device_class=SensorDeviceClass.VOLUME_FLOW_RATE,
+            state_class=SensorStateClass.MEASUREMENT,
+            native_unit_of_measurement=UnitOfVolumeFlowRate.GALLONS_PER_MINUTE,
+        ),
+        SensorEntityDescription(
+            key="reserve_capacity",
+            translation_key="reserve_capacity",
+            device_class=SensorDeviceClass.VOLUME_STORAGE,
+            entity_category=EntityCategory.DIAGNOSTIC,
+            state_class=SensorStateClass.MEASUREMENT,
+            native_unit_of_measurement=UnitOfVolume.GALLONS,
+        ),
+        *(
+            SensorEntityDescription(
+                key=f"avg_water_use_{number}",
+                translation_key="avg_water_use",
+                translation_placeholders={"number": str(number)},
+                device_class=SensorDeviceClass.VOLUME,
+                entity_category=EntityCategory.DIAGNOSTIC,
+                native_unit_of_measurement=UnitOfVolume.GALLONS,
+            )
+            for number in range(1, 8)
+        ),
+        SensorEntityDescription(
+            key="no_of_regens",
+            translation_key="no_of_regens",
+            entity_category=EntityCategory.DIAGNOSTIC,
+            state_class=SensorStateClass.TOTAL_INCREASING,
+        ),
+        SensorEntityDescription(
+            key="regen_trigr_hour",
+            translation_key="regen_trigr_hour",
+            entity_category=EntityCategory.DIAGNOSTIC,
+        ),
+    )
+}
+
+
+def _as_number(value: Any) -> float | int | None:
+    """Return a reported value as a number, or None if it isn't one."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return int(number) if number.is_integer() else number
+
+
+def _field_description(field: str, field_data: dict) -> PentairSensorEntityDescription:
+    """Return the description of a sensor for a device field."""
+    name = (field_data.get("name") or field).strip()
+    if known := KNOWN_FIELDS.get(name.lower()):
+        return PentairSensorEntityDescription(
+            key=field,
+            translation_key=known.translation_key,
+            translation_placeholders=known.translation_placeholders,
+            device_class=known.device_class,
+            entity_category=known.entity_category,
+            native_unit_of_measurement=known.native_unit_of_measurement,
+            state_class=known.state_class,
+            value_fn=lambda data: _as_number(get_field_value(field, data)),
+        )
+    unit = UNIT_MAP.get(field_data.get("unit"))
+    return PentairSensorEntityDescription(
+        key=field,
+        name=name.capitalize(),
+        entity_category=(
+            None if field_data.get("category") == "data" else EntityCategory.DIAGNOSTIC
+        ),
+        native_unit_of_measurement=unit,
+        state_class=SensorStateClass.MEASUREMENT if unit else None,
+        translation_key=field,
+        value_fn=lambda data: get_field_value(field, data),
+    )
 
 
 async def async_setup_entry(
@@ -75,25 +189,11 @@ async def async_setup_entry(
                     continue
                 if not isinstance(field_data, dict):
                     continue
-                unit = UNIT_MAP.get(field_data.get("unit"))
-                entity_description = PentairSensorEntityDescription(
-                    key=field,
-                    name=(field_data.get("name") or field).strip().capitalize(),
-                    entity_category=(
-                        None
-                        if field_data.get("category") == "data"
-                        else EntityCategory.DIAGNOSTIC
-                    ),
-                    native_unit_of_measurement=unit,
-                    state_class=SensorStateClass.MEASUREMENT if unit else None,
-                    translation_key=field,
-                    value_fn=lambda data, field=field: get_field_value(field, data),
-                )
                 entities.append(
                     PentairSensorEntity(
                         coordinator=device_coordinator,
                         config_entry=config_entry,
-                        description=entity_description,
+                        description=_field_description(field, field_data),
                         device_id=data["deviceId"],
                     )
                 )
@@ -162,7 +262,7 @@ class PentairSensorEntity(PentairEntity, SensorEntity):
     entity_description: PentairSensorEntityDescription
 
     @property
-    def native_value(self) -> str | int | datetime | None:
+    def native_value(self) -> str | float | datetime | None:
         """Return the value reported by the sensor."""
         if isinstance(device_data := self.get_device(), dict):
             return self.entity_description.value_fn(device_data)

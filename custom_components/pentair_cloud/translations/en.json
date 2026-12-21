@@ -31,11 +31,19 @@
     },
     "sensor": {
       "average_salt_usage_per_day": { "name": "Average daily salt usage" },
+      "avg_water_use": { "name": "Average water use {number}" },
       "battery_level": { "name": "Battery level" },
+      "curr_flow_rate": { "name": "Water flow" },
+      "day_volume_used": { "name": "Water used today" },
       "device_time": { "name": "Device time" },
       "last_report": { "name": "Last report" },
       "motor_speed": { "name": "Motor speed" },
-      "salt_level": { "name": "Salt level" }
+      "no_of_regens": { "name": "Regenerations" },
+      "regen_trigr_hour": { "name": "Regeneration hour" },
+      "reserve_capacity": { "name": "Reserve capacity" },
+      "salt_level": { "name": "Salt level" },
+      "vol_used_4m_lastregen": { "name": "Water used since regeneration" },
+      "volume_left": { "name": "Soft water remaining" }
     }
   }
 }
