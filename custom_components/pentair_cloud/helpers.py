@@ -15,9 +15,12 @@ from requests import HTTPError
 _LOGGER = logging.getLogger(__name__)
 
 
-def convert_timestamp(_ts: float) -> datetime:
-    """Convert a timestamp to a datetime."""
-    return datetime.fromtimestamp(_ts / (1000 if _ts > time() else 1), UTC)
+def convert_timestamp(_ts: float) -> datetime | None:
+    """Convert a timestamp to a datetime, or None if it is out of range."""
+    try:
+        return datetime.fromtimestamp(_ts / (1000 if _ts > time() else 1), UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def is_auth_error(err: BaseException) -> bool:

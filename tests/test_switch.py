@@ -985,6 +985,7 @@ async def test_report_time_from_the_far_future_does_not_break_the_switch(
     )
     await hass.async_block_till_done()
     assert hass.states.get(ENTITY).state != "unavailable"
+    assert hass.states.get("sensor.pool_last_report").state == "unknown"
 
 
 async def test_a_new_report_moves_the_stale_refresh(
