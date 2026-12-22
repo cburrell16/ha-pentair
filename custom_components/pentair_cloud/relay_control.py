@@ -23,16 +23,19 @@ from .relay import (
     VERIFY_INTERVAL,
     VERIFY_TIMEOUT,
     Relay,
+    ScheduleEnd,
     confirmed,
     field_value,
     last_report,
     plan,
     report_blocker,
     reported_after,
+    schedule_time,
 )
 
 if TYPE_CHECKING:
     from .coordinator import PentairDeviceDataUpdateCoordinator
+    from .field_control import FieldState
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -59,6 +62,10 @@ class RelayState:
 
 
 DATA_RELAYS: HassKey[dict[tuple[str, int], RelayState]] = HassKey(f"{DOMAIN}_relays")
+# Schedule writes per (device, relay, end), kept by `schedule_control`
+DATA_SCHEDULES: HassKey[dict[tuple[str, int, ScheduleEnd], FieldState]] = HassKey(
+    f"{DOMAIN}_relay_schedules"
+)
 
 
 class _WriteNotApplied(Exception):
@@ -216,6 +223,62 @@ async def async_set_relay(
     await result
 
 
+def _schedule_pending(
+    hass: HomeAssistant,
+    coordinator: PentairDeviceDataUpdateCoordinator,
+    relay: Relay,
+    device: dict,
+) -> str | None:
+    """Return why an unconfirmed schedule change blocks the command, or None.
+
+    A schedule write that was sent but not confirmed may still apply, and the
+    times read may be the device's old ones or only Pentair's copy of the
+    write. Either way a decision from them could be undone when it lands. A
+    write the device has reported since is forgotten, by
+    `pending_schedule_change`.
+    """
+    if (end := pending_schedule_change(hass, coordinator, relay, device)) is None:
+        return None
+    return (
+        f"its last schedule {end} change is not yet confirmed, so try again "
+        f"after the next device report, or set the {end} again"
+    )
+
+
+def pending_schedule_change(
+    hass: HomeAssistant,
+    coordinator: PentairDeviceDataUpdateCoordinator,
+    relay: Relay,
+    device: dict,
+    ends: tuple[ScheduleEnd, ...] = ("start", "stop"),
+) -> ScheduleEnd | None:
+    """Return the first of `ends` with a schedule change still unconfirmed.
+
+    A change the device has reported since its write is forgotten here: a
+    report newer than both the first report read after the write (Pentair's
+    clock) and the write itself (HA's clock), showing the value. If the
+    write's own wait read no report, this read's report becomes that first
+    one, and a newer report decides.
+    """
+    schedules = hass.data.get(DATA_SCHEDULES, {})
+    for end in ends:
+        pending = schedules.get((coordinator.device_id, relay.number, end))
+        if pending is None or pending.unconfirmed is None:
+            continue
+        if pending.unconfirmed_since is None:
+            pending.unconfirmed_since = last_report(device)
+        if (
+            reported_after(device, pending.unconfirmed_since)
+            and pending.unconfirmed_written is not None
+            and reported_after(device, pending.unconfirmed_written)
+            and schedule_time(relay, end, device["fields"]) == pending.unconfirmed
+        ):
+            pending.forget()
+            continue
+        return end
+    return None
+
+
 async def _async_command(
     hass: HomeAssistant,
     coordinator: PentairDeviceDataUpdateCoordinator,
@@ -231,6 +294,8 @@ async def _async_command(
     if (device := await _async_read(coordinator)) is None:
         raise HomeAssistantError(f"{prefix}: its state can't be read, nothing sent")
     if blocker := report_blocker(device, _now_ms()):
+        raise HomeAssistantError(f"{prefix}: {blocker}, nothing sent")
+    if blocker := _schedule_pending(hass, coordinator, relay, device):
         raise HomeAssistantError(f"{prefix}: {blocker}, nothing sent")
     before = last_report(device)
 

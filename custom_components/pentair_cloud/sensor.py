@@ -40,6 +40,7 @@ from .clw1 import (
 from .const import DOMAIN, SECRET_FIELDS
 from .entity import PentairEntity
 from .helpers import convert_timestamp, get_field_value
+from .pump_run_control import held_since, hold_until
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -221,10 +222,54 @@ async def async_setup_entry(
                     )
                 )
 
-    if not entities:
+    pump_holds = [
+        PentairPumpHoldSensorEntity(
+            coordinator=device_coordinator,
+            config_entry=config_entry,
+            description=SensorEntityDescription(
+                key="pump_held_until",
+                translation_key="pump_held_until",
+                device_class=SensorDeviceClass.TIMESTAMP,
+            ),
+            device_id=data["deviceId"],
+        )
+        for device_coordinator in coordinator.device_coordinators
+        if isinstance(data := device_coordinator.get_device_data(), dict)
+        and data.get("deviceType") == "PIF0"
+        and isinstance(data.get("deviceId"), str)
+        and isinstance(data.get("fields"), dict)
+        and all(key in data["fields"] for key in ("ifs1", "ifs2", "ifs4"))
+    ]
+
+    if not entities and not pump_holds:
         return
 
-    async_add_entities(entities)
+    async_add_entities([*entities, *pump_holds])
+
+
+class PentairPumpHoldSensorEntity(PentairEntity, SensorEntity):
+    """When Home Assistant enables the IntelliConnect pump it holds off.
+
+    Unknown while no hold is set. Its ``held_since`` attribute says when the
+    hold began, for an alert on a long one.
+    """
+
+    @property
+    def native_value(self) -> datetime | None:
+        """Return when the held pump is enabled again."""
+        if (until := hold_until(self.hass, self._device_id)) is None:
+            return None
+        return convert_timestamp(until)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return when the hold began."""
+        since = held_since(self.hass, self._device_id)
+        return {
+            "held_since": None
+            if since is None
+            else convert_timestamp(since).isoformat()
+        }
 
 
 def _intellivibe_sensors() -> tuple[PentairSensorEntityDescription, ...]:

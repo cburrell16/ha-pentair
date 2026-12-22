@@ -29,8 +29,16 @@
       "secondary_pump": { "name": "Secondary pump" },
       "water_level": { "name": "Water level" }
     },
+    "button": {
+      "resume_schedule": { "name": "Resume schedule" },
+      "set_pump_speed": { "name": "Set pump speed" }
+    },
     "light": {
       "zone": { "name": "Zone {zone}" }
+    },
+    "number": {
+      "program_speed": { "name": "Program {number} speed" },
+      "speed_target": { "name": "Pump speed target" }
     },
     "sensor": {
       "average_salt_usage_per_day": { "name": "Average daily salt usage" },
@@ -44,6 +52,7 @@
       "last_report": { "name": "Last report" },
       "motor_speed": { "name": "Motor speed" },
       "no_of_regens": { "name": "Regenerations" },
+      "pump_held_until": { "name": "Pump held until" },
       "regen_trigr_hour": { "name": "Regeneration hour" },
       "reserve_capacity": { "name": "Reserve capacity" },
       "salt_level": { "name": "Salt level" },
@@ -51,7 +60,14 @@
       "volume_left": { "name": "Soft water remaining" }
     },
     "switch": {
+      "program": { "name": "Program {number}" },
+      "program_named": { "name": "Program {number} {name}" },
+      "pump_enabled": { "name": "Pump enabled" },
       "relay1": { "name": "Relay 1" }
+    },
+    "time": {
+      "relay_schedule_start": { "name": "Relay {number} schedule start" },
+      "relay_schedule_stop": { "name": "Relay {number} schedule stop" }
     }
   }
 }

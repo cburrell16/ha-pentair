@@ -17,6 +17,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from . import PentairConfigEntry
 from .entity import PentairEntity
 from .helpers import get_field_value
+from .pump_run import pump_enabled
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -27,6 +28,14 @@ class PentairBinarySensorEntityDescription(BinarySensorEntityDescription):
 
 
 SENSOR_MAP: dict[str | None, tuple[PentairBinarySensorEntityDescription, ...]] = {
+    # IntelliConnect: the pump is enabled, so its schedules run (`pump_run`)
+    "PIF0": (
+        PentairBinarySensorEntityDescription(
+            key="pump_enabled",
+            translation_key="pump_enabled",
+            is_on=lambda data: pump_enabled(data.get("fields")),
+        ),
+    ),
     "IF31": (
         PentairBinarySensorEntityDescription(
             key="pump_enabled",

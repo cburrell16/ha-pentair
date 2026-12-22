@@ -286,3 +286,51 @@ def reported_after(device: Any, after_ms: int) -> bool:
     """Return whether the device has reported since ``after_ms``."""
     delivered = last_report(device)
     return delivered is not None and delivered > after_ms
+
+
+ScheduleEnd = Literal["start", "stop"]
+
+
+def schedule_time(relay: Relay, end: ScheduleEnd, fields: Any) -> int | None:
+    """Return one end of the schedule window, in seconds after midnight UTC.
+
+    None unless the whole window can be read, as a change to one end is
+    checked against the other.
+    """
+    if (window := _window(relay, fields)) is None:
+        return None
+    return window[0] if end == "start" else window[1]
+
+
+def schedule_blocker(relay: Relay, fields: Any) -> str | None:
+    """Return why the schedule can't be changed from these fields, or None."""
+    if _window(relay, fields) is None:
+        return "its schedule can't be read"
+    return None
+
+
+def schedule_invalid(
+    relay: Relay, end: ScheduleEnd, value: int, fields: Any
+) -> str | None:
+    """Return why the window that results would not run, or None.
+
+    The window kept by the device is in UTC. One that crosses midnight UTC is
+    refused: `in_window` reads one, but the device has not been seen to run
+    one, so the switch could not rely on it. A stop at midnight UTC (86400,
+    or 0 as `in_window` reads it) is accepted only in the form the device
+    already has, as it has not been seen to take one written.
+    """
+    if (window := _window(relay, fields)) is None:
+        return None  # `schedule_blocker` refuses this
+    start, stop = (value, window[1]) if end == "start" else (window[0], value)
+    if end == "stop" and value in (0, DAY) and window[1] != value:
+        return "a stop at midnight UTC isn't supported"
+    if stop == 0 and start != 0:
+        # A stop of 0 is midnight, as `in_window` reads it (a start of 0 with
+        # it is an empty window, refused below)
+        stop = DAY
+    if start == stop:
+        return "its start and stop would be the same"
+    if start > stop:
+        return "its start would be after its stop in UTC, the device's clock"
+    return None

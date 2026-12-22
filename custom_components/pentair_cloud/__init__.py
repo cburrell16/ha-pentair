@@ -19,12 +19,21 @@ from .coordinator import (
     PentairDeviceDataUpdateCoordinator,
 )
 from .helpers import is_auth_error
+from .pump_run_control import async_load_states
 
 type PentairConfigEntry = ConfigEntry[PentairDataUpdateCoordinator]
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS = [Platform.BINARY_SENSOR, Platform.LIGHT, Platform.SENSOR, Platform.SWITCH]
+PLATFORMS = [
+    Platform.BINARY_SENSOR,
+    Platform.BUTTON,
+    Platform.LIGHT,
+    Platform.NUMBER,
+    Platform.SENSOR,
+    Platform.SWITCH,
+    Platform.TIME,
+]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: PentairConfigEntry) -> bool:
@@ -62,6 +71,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: PentairConfigEntry) -> b
     )
 
     entry.runtime_data = coordinator
+    # What an earlier run left owed, such as a held pump enable, before any
+    # entity can send a command
+    await async_load_states(hass)
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
