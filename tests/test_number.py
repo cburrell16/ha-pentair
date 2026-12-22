@@ -12,7 +12,12 @@ from pypentair import PentairApiException
 import pytest
 import requests
 
-from custom_components.pentair_cloud import field_control, number, relay_control
+from custom_components.pentair_cloud import (
+    field_control,
+    number,
+    pump_run_control,
+    relay_control,
+)
 from custom_components.pentair_cloud.pump import PUMP_PROGRAMS, requested_rpm, speed
 from custom_components.pentair_cloud.pump_control import (
     DATA_PROGRAMS,
@@ -602,3 +607,53 @@ async def test_malformed_device_gets_no_numbers(
 def test_huge_request_is_refused() -> None:
     assert requested_rpm(10**400) is None
     assert requested_rpm(-(10**400)) is None
+
+
+# The heater needs the pump's flow: a speed write, which primes the pump, is
+# refused while it runs, cools down or may still be cooling down
+
+
+@pytest.mark.parametrize(
+    ("heater", "match"),
+    [
+        ({"htd1": "1"}, "heater is on"),
+        ({"htd1": "0", "htd14": "120"}, "cool-down"),
+        ({"htd1": "?"}, "can't be read"),
+    ],
+)
+async def test_speed_refused_while_the_heater_needs_the_flow(
+    hass: HomeAssistant,
+    client: FakeIntelliConnect,
+    heater: dict[str, str],
+    match: str,
+) -> None:
+    await setup_integration(hass, client)
+    client.script(fields(1600, **heater))
+    with pytest.raises(HomeAssistantError, match=match):
+        await _set(hass, 2000)
+    assert client.writes == []
+
+
+async def test_speed_set_with_the_heater_off_and_cooled_down(
+    hass: HomeAssistant, client: FakeIntelliConnect
+) -> None:
+    await setup_integration(hass, client)
+    off = {"htd1": "0", "htd14": "0"}
+    client.script(fields(1600, **off), fields(1600, **off), fields(2000, **off))
+    await _set(hass, 2000)
+    assert client.writes == [{"ifd4": "2000"}]
+
+
+async def test_speed_refused_right_after_a_heater_off(
+    hass: HomeAssistant, client: FakeIntelliConnect
+) -> None:
+    # Home Assistant turned the heater off a moment ago; the reports don't
+    # show its cool-down yet
+    await setup_integration(hass, client)
+    off = {"htd1": "0", "htd14": "0"}
+    client.script(fields(1600, **off))
+    with patch.object(pump_run_control, "_now_ms", lambda: client.clock_ms):
+        pump_run_control._state(hass, INTELLICONNECT_ID).heater_off_at = client.clock_ms
+        with pytest.raises(HomeAssistantError, match="moments ago"):
+            await _set(hass, 2000)
+    assert client.writes == []

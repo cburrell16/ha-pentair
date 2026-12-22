@@ -399,6 +399,45 @@ def _heater_off_blocker(
     return None
 
 
+def _heater_flow_blocker(state: RunState | None, device: dict) -> str | None:
+    """Return why the heater needs the pump's flow left alone, or None.
+
+    A speed write makes the pump prime, and to the running program it was
+    seen to drop the pump to 0 rpm for about 30 s: the heater must not run,
+    or cool down, with the pump off. `state` is None when Home Assistant has
+    sent the pump no command, so there is no heater-off of its own to wait on.
+    """
+    fields = device["fields"]
+    if heater_mode(fields) is None and HEATER in fields:
+        return "whether the heater is on can't be read"
+    if heater_on(fields):
+        return "the heater is on and needs the pump's flow, so turn it off first"
+    if (left := cool_down_left(fields)) is not None and left > 0:
+        return "the heater's cool-down needs the pump's flow"
+    if state is not None and _heater_settling(state, device):
+        # An echo of the heater-off can read it off with no cool-down
+        # before the device has either
+        return (
+            "the heater was turned off moments ago and its cool-down may not show yet"
+        )
+    return None
+
+
+def speed_write_blocker(
+    hass: HomeAssistant, device_id: str
+) -> Callable[[dict], str | None]:
+    """Return the check a program speed write runs on its own fresh read.
+
+    It refuses the write while the heater needs the pump's flow, as Set pump
+    speed does (see `_heater_flow_blocker`).
+    """
+
+    def blocker(device: dict) -> str | None:
+        return _heater_flow_blocker(hass.data.get(DATA_RUN, {}).get(device_id), device)
+
+    return blocker
+
+
 def _heater_settling(state: RunState, device: dict) -> bool:
     """Return whether a heater-off Home Assistant wrote may not show yet.
 
@@ -840,19 +879,8 @@ async def _async_set_manual(
 
     def blocker(device: dict) -> str | None:
         fields = device["fields"]
-        if heater_mode(fields) is None and HEATER in fields:
-            return "whether the heater is on can't be read"
-        if heater_on(fields):
-            return "the heater is on and needs the pump's flow, so turn it off first"
-        if (left := cool_down_left(fields)) is not None and left > 0:
-            return "the heater's cool-down needs the pump's flow"
-        if _heater_settling(state, device):
-            # An echo of the heater-off can read it off with no cool-down
-            # before the device has either
-            return (
-                "the heater was turned off moments ago and its cool-down may "
-                "not show yet"
-            )
+        if reason := _heater_flow_blocker(state, device):
+            return reason
         if state.unconfirmed == STOP:
             # The start would be refused, after the speed was written
             return "an earlier stop is not confirmed and may still stop the pump"

@@ -22,6 +22,7 @@ from .entity import PentairEntity
 from .pump import MAX_RPM, MIN_RPM, PUMP_PROGRAMS, PumpProgram, requested_rpm, speed
 from .pump_control import async_set_program_speed
 from .pump_run import manual_program
+from .pump_run_control import speed_write_blocker
 from .relay import report_blocker
 
 
@@ -137,7 +138,13 @@ class PentairProgramSpeedEntity(PentairEntity, NumberEntity):
     async def async_set_native_value(self, value: float) -> None:
         """Set the program's speed. Its reads update the state as it goes."""
         await async_set_program_speed(
-            self.hass, self.coordinator, self.entity_description.program, value
+            self.hass,
+            self.coordinator,
+            self.entity_description.program,
+            value,
+            # The write makes the pump prime: refused while the heater needs
+            # the pump's flow
+            unless=speed_write_blocker(self.hass, self.coordinator.device_id),
         )
 
 
