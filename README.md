@@ -75,6 +75,19 @@ Alternatively:
 4. Follow the instructions to add the integration to your Home Assistant
 <!-- END AUTO-GENERATED INSTALLATION -->
 
+## 🔌 IntelliConnect relay switch
+
+An IntelliConnect gets a switch for relay 1.
+
+- **On** sets the relay to on, where it stays until it is turned off. If the relay's schedule already has it on and is not about to end, nothing is changed and the schedule turns it off as usual.
+- **Off** returns the relay to its schedule. It is refused while the schedule is active or about to start, since the schedule would keep the relay on, and when the schedule can't be read.
+
+A command waits for the IntelliConnect to report the new state, which usually takes under a minute, and fails if it hasn't after two and a half minutes. A failed command says whether anything was sent. If something was sent but not confirmed, the next command for that relay sends its state again instead of assuming nothing needs to change. Home Assistant forgets that after a restart.
+
+Nothing is sent while the device is offline, has not reported for three minutes, or is in a mode the integration doesn't know. In the first two cases the switch is unavailable, and Home Assistant skips calls to an unavailable entity without an error.
+
+Commands compare the times of the device's reports with Home Assistant's clock, so that clock needs to be right. If it is ahead, confirmation takes that much longer and reports look older than they are. Keep it within a minute: from about one to two minutes ahead, depending on how often the device reports, commands can time out unconfirmed and the switch can show unavailable. From two and a half minutes ahead commands always time out, and from three the switch is always unavailable. While it is unavailable, nothing is sent.
+
 ---
 
 <!-- BEGIN AUTO-GENERATED FOOTER -->

@@ -27,6 +27,23 @@ When you open this repository with Visual Studio code you are asked to "Reopen i
 
 _If you don't see this notification, open the command palette and select `Remote-Containers: Reopen Folder in Container`._
 
+### Running the tests
+
+Install the requirements and the Home Assistant test plugin, then run `pytest`
+from the repository root:
+
+```
+python3 -m pip install -r requirements.txt pytest-homeassistant-custom-component
+pytest
+```
+
+From Home Assistant 2026.11 the plugin is published as `pytest-homeassistant`
+instead; the tests import from either name.
+
+The test plugin pins the Home Assistant version it tests against, which can be
+older than the one the container installs, so use a separate virtual
+environment if you want to keep the container's newer Home Assistant.
+
 ### Step by Step debugging
 
 With the development container,

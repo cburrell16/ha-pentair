@@ -49,6 +49,9 @@
       "salt_level": { "name": "Salt level" },
       "vol_used_4m_lastregen": { "name": "Water used since regeneration" },
       "volume_left": { "name": "Soft water remaining" }
+    },
+    "switch": {
+      "relay1": { "name": "Relay 1" }
     }
   }
 }
