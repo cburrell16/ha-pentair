@@ -217,7 +217,11 @@ class PentairDeviceDataUpdateCoordinator(DataUpdateCoordinator):
         at the next regular poll.
         """
         self._unsub_write_refresh = None
-        await self.async_request_refresh()
+        if self._shut_down:
+            return
+        # Refresh directly rather than through the debouncer, so the read has
+        # run before the holds are checked below
+        await self.async_refresh()
         now = time.monotonic()
         if not self.last_update_success or self.get_device_data() is None:
             # A failed or empty read leaves expired holds in place, so they are
