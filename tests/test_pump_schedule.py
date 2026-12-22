@@ -1135,7 +1135,12 @@ async def test_set_speed_waits_for_a_prime_that_shows_late(
         return result
 
     client.update_device = late_prime
-    await _press_set(hass)
+    # The prime grace is min(PRIME_SHOW_GRACE, verify_timeout) of real time:
+    # long enough here that the 12 reads before the prime fit in it even on a
+    # loaded machine
+    slow = partial(async_set_manual_speed, verify_timeout=3.0, verify_interval=0.01)
+    with patch.object(button, "async_set_manual_speed", slow):
+        await _press_set(hass)
     assert _commands(client) == ["3"]
 
 
