@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import UTC, datetime
 import logging
 from time import time
@@ -70,3 +71,24 @@ def diff_data(old: Any, new: Any, path: str = "root") -> dict[str, tuple[Any, An
             )
         return changes
     return {} if old == new else {path: (old, new)}
+
+
+def merge_field_values(
+    data: Mapping[str, Any] | None, fields: Mapping[str, str]
+) -> dict[str, Any] | None:
+    """Return a copy of a device payload with written field values applied."""
+    if not isinstance(data, Mapping) or not isinstance(data.get("data"), Mapping):
+        return None
+    device = dict(data["data"])
+    raw_fields = device.get("fields")
+    if not isinstance(raw_fields, Mapping):
+        return None
+    device_fields = dict(raw_fields)
+    for key, value in fields.items():
+        current = device_fields.get(key)
+        if isinstance(current, Mapping):
+            device_fields[key] = {**current, "value": value}
+        else:
+            device_fields[key] = value
+    device["fields"] = device_fields
+    return {**data, "data": device}
