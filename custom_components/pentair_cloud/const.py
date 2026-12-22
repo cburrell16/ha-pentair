@@ -28,5 +28,8 @@ TO_REDACT: Final = {
     "s23",  # SSID
     # Softener network details
     "s65",  # SSID
+    # IntelliVibe controller location
+    "rsv11",  # Latitude
+    "rsv12",  # Longitude
     *SECRET_FIELDS,
 }

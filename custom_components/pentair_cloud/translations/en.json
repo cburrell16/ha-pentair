@@ -29,11 +29,16 @@
       "secondary_pump": { "name": "Secondary pump" },
       "water_level": { "name": "Water level" }
     },
+    "light": {
+      "zone": { "name": "Zone {zone}" }
+    },
     "sensor": {
       "average_salt_usage_per_day": { "name": "Average daily salt usage" },
       "avg_water_use": { "name": "Average water use {number}" },
       "battery_level": { "name": "Battery level" },
+      "controller_temperature": { "name": "Controller temperature" },
       "curr_flow_rate": { "name": "Water flow" },
+      "current_draw": { "name": "Current draw" },
       "day_volume_used": { "name": "Water used today" },
       "device_time": { "name": "Device time" },
       "last_report": { "name": "Last report" },
