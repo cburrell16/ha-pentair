@@ -175,6 +175,20 @@ class RunState:
     heater_off_seen: int | None = None
     # The heater's mode, as written to turn it off for a stop
     heater: FieldState = field(default_factory=FieldState)
+    # When a stop began to be sent, by Home Assistant's clock, until its
+    # command ends. Saved: found after a restart, it says Home Assistant may
+    # have stopped while sending it. Only ever a label, read by nothing that
+    # decides a command or a hold.
+    stop_started: int | None = None
+    # The held_since of a hold that followed a stop Home Assistant may have
+    # cut off, shown on the held-until sensor. Tied to that hold: a later
+    # hold, or none, is not flagged.
+    interrupted_hold: int | None = None
+    # The owed fields as they were before a stop set its own, saved in their
+    # place until the stop is confirmed or its command ends, so no save writes
+    # an enable for a stop yet to confirm, whichever device's change made it.
+    # Only that window: what a command's fresh reads settle is saved as is.
+    settled: tuple | None = None
 
     def forget(self) -> None:
         """Forget an unconfirmed command."""
@@ -241,6 +255,12 @@ async def _async_load_states(hass: HomeAssistant) -> None:
         )
         state.heater_off_report = _saved_int(item.get("heater_off_report"))
         state.heater_off_seen = _saved_int(item.get("heater_off_seen"))
+        stop_started = _saved_int(item.get("stop_started"))
+        # One later than now was saved with a clock running ahead: taken as now
+        state.stop_started = (
+            min(stop_started, _now_ms()) if stop_started is not None else None
+        )
+        state.interrupted_hold = _saved_int(item.get("interrupted_hold"))
 
 
 def _saved_int(value: Any) -> int | None:
@@ -263,6 +283,18 @@ def _async_notify(hass: HomeAssistant) -> None:
         async_dispatcher_send(hass, run_state_signal(device_id))
 
 
+def _owed(state: RunState) -> tuple:
+    """Return the owed fields: what a command may change before it confirms."""
+    return (
+        state.owes_enable,
+        state.owes_after,
+        state.enable_at,
+        state.held_since,
+        state.hold,
+        state.interrupted_hold,
+    )
+
+
 @callback
 def _async_save(hass: HomeAssistant) -> None:
     """Save the states now, in a task. Commands are rare, so writes are too.
@@ -278,25 +310,40 @@ def _async_save(hass: HomeAssistant) -> None:
     the save opened a window in which the pump, the heater, the schedule or
     a shutdown could change what the command had checked, each needing its
     own recheck, for a gap this rare and this visible.
+
+    A stop's start is saved instead, without waiting, as `stop_started`, so
+    such a hold can be flagged as interrupted at once. While any command
+    stop is unconfirmed, its device's owed fields are saved as they were
+    before it (`settled`): an enable for it is never on disk until then.
     """
     _async_notify(hass)
     if (store := hass.data.get(DATA_STORE)) is None:
         return
 
     def snapshot() -> dict[str, Any]:
-        return {
-            device_id: {
-                "owes_enable": state.owes_enable,
-                "owes_after": state.owes_after,
-                "enable_at": state.enable_at,
-                "held_since": state.held_since,
-                "hold": state.hold,
+        saved = {}
+        for device_id, state in hass.data.get(DATA_RUN, {}).items():
+            (
+                owes_enable,
+                owes_after,
+                enable_at,
+                held_since,
+                hold,
+                interrupted_hold,
+            ) = state.settled if state.settled is not None else _owed(state)
+            saved[device_id] = {
+                "owes_enable": owes_enable,
+                "owes_after": owes_after,
+                "enable_at": enable_at,
+                "held_since": held_since,
+                "hold": hold,
+                "interrupted_hold": interrupted_hold,
+                "stop_started": state.stop_started,
                 "heater_off_at": state.heater_off_at,
                 "heater_off_report": state.heater_off_report,
                 "heater_off_seen": state.heater_off_seen,
             }
-            for device_id, state in hass.data.get(DATA_RUN, {}).items()
-        }
+        return saved
 
     hass.async_create_background_task(
         store.async_save(snapshot()), f"{DOMAIN} save pump state"
@@ -390,7 +437,9 @@ def settle_from_report(
     before = _saved_view(state)
     _note_heater_off_report(state, device)
     _settle(state, device)
+    held = state.owes_enable
     _watch_disable(state, device)
+    _check_interrupted(state, device, held)
     action = _due(state, device)
     if _saved_view(state) != before:
         _async_save(hass)
@@ -409,10 +458,8 @@ def settle_from_report(
 
 def _saved_view(state: RunState) -> tuple:
     return (
-        state.owes_enable,
-        state.owes_after,
-        state.enable_at,
-        state.held_since,
+        *_owed(state),
+        state.stop_started,
         state.heater_off_at,
         state.heater_off_report,
         state.heater_off_seen,
@@ -515,6 +562,36 @@ def _heater_settling(state: RunState, device: dict) -> bool:
     return state.heater_off_seen is None or not reported_after(
         device, state.heater_off_seen + HEATER_OFF_SETTLE * 1000
     )
+
+
+def _check_interrupted(state: RunState, device: dict, held: bool) -> None:
+    """Decide a saved stop start, found after a restart, on a trusted report.
+
+    A hold `_watch_disable` just started for it is flagged interrupted: Home
+    Assistant may have stopped while that stop went out. Only a label: the
+    hold and its enable are what they would be without it. Kept, for the
+    next report, while this one settles nothing (the pump still turning, or
+    its enabled state unclear).
+    """
+    if state.stop_started is None:
+        return
+    if not held and state.owes_enable and state.hold == HOLD_PUMP_OFF:
+        state.interrupted_hold = state.held_since
+        _LOGGER.warning(
+            "The pump reads disabled after a restart, and Home Assistant may "
+            "have stopped while sending it a stop: held off as turned off, "
+            "enabled again in %s hours. Resume schedule ends the hold",
+            HOLD // 3600,
+        )
+    elif not held and (
+        pump_enabled(device["fields"]) is not True
+        # An enabled report from before the stop says nothing about it. A
+        # report trusted at all is newer than a stop minutes old, so clocks
+        # that differ can't keep the start long
+        or not reported_after(device, state.stop_started)
+    ):
+        return
+    state.stop_started = None
 
 
 def _watch_disable(state: RunState, device: dict) -> None:
@@ -1127,6 +1204,15 @@ def hold_kind(hass: HomeAssistant, device_id: str) -> str | None:
     return hass.data[DATA_RUN][device_id].hold
 
 
+def hold_interrupted(hass: HomeAssistant, device_id: str) -> bool:
+    """Return whether the pump's hold followed a stop Home Assistant may have
+    cut off by stopping itself.
+    """
+    if (since := held_since(hass, device_id)) is None:
+        return False
+    return hass.data[DATA_RUN][device_id].interrupted_hold == since
+
+
 def hold_until(hass: HomeAssistant, device_id: str) -> int | None:
     """Return when Home Assistant enables the held pump, in epoch ms, or None."""
     state = hass.data.get(DATA_RUN, {}).get(device_id)
@@ -1528,64 +1614,72 @@ async def _async_stop(
         )
     _check_can_send(coordinator, prefix)
 
-    owed = (
-        state.owes_enable,
-        state.owes_after,
-        state.enable_at,
-        state.held_since,
-        state.hold,
-    )
-    # Set before the write, so a stop cut short by a reload is still owed
-    # its enable, which a poll then sends once the stop shows and it is due
-    state.owes_enable = True
-    state.owes_after = _now_ms()
-    state.enable_at = _enable_at(intent, fields)
-    state.held_since = None if intent == ENABLE_NOW else _now_ms()
-    state.hold = HOLD_SCHEDULE if intent == ENABLE_AFTER_SCHEDULE else HOLD_PUMP_OFF
+    # Saved now, without waiting, so a restart before this command ends can
+    # flag the hold that follows as interrupted. It is made before the owed
+    # fields are set, so it saves no enable for this stop. Only a label: nothing decides a command on it.
+    state.stop_started = _now_ms()
+    _async_save(hass)
     try:
-        device = await _async_send(
-            hass, coordinator, state, STOP, stopped, verify_timeout, verify_interval
-        )
-    except _WriteNotApplied as err:
-        (
-            state.owes_enable,
-            state.owes_after,
-            state.enable_at,
-            state.held_since,
-            state.hold,
-        ) = owed
-        raise HomeAssistantError(f"{prefix}: {err}, nothing changed") from err
-    except _NotConfirmed as err:
-        # The pump is not enabled now: a stop still on its way would disable
-        # it after that
-        later = (
-            "enables the pump again once the stop shows"
-            if intent == ENABLE_NOW
-            else "keeps the pump off as asked once the stop shows"
-        )
-        raise HomeAssistantError(
-            f"{prefix}: the device did not confirm the stop{_detail(err)}. It may "
-            f"still apply and leave the pump disabled; Home Assistant {later}. "
-            "Check the Pentair Home app"
-        ) from err
+        owed = _owed(state)
+        state.settled = owed
+        # Set before the write, so a stop cut short by a reload is still owed
+        # its enable, which a poll then sends once the stop shows and it is due
+        state.owes_enable = True
+        state.owes_after = _now_ms()
+        state.enable_at = _enable_at(intent, fields)
+        state.held_since = None if intent == ENABLE_NOW else _now_ms()
+        state.hold = HOLD_SCHEDULE if intent == ENABLE_AFTER_SCHEDULE else HOLD_PUMP_OFF
+        try:
+            device = await _async_send(
+                hass, coordinator, state, STOP, stopped, verify_timeout, verify_interval
+            )
+            # Confirmed: its owed enable may be saved now
+            state.settled = None
+        except _WriteNotApplied as err:
+            (
+                state.owes_enable,
+                state.owes_after,
+                state.enable_at,
+                state.held_since,
+                state.hold,
+                state.interrupted_hold,
+            ) = owed
+            raise HomeAssistantError(f"{prefix}: {err}, nothing changed") from err
+        except _NotConfirmed as err:
+            # The pump is not enabled now: a stop still on its way would disable
+            # it after that
+            later = (
+                "enables the pump again once the stop shows"
+                if intent == ENABLE_NOW
+                else "keeps the pump off as asked once the stop shows"
+            )
+            raise HomeAssistantError(
+                f"{prefix}: the device did not confirm the stop{_detail(err)}. It may "
+                f"still apply and leave the pump disabled; Home Assistant {later}. "
+                "Check the Pentair Home app"
+            ) from err
 
-    fields = device["fields"]
-    if (confirmed_at := last_report(device)) is not None:
-        state.owes_after = max(state.owes_after or 0, confirmed_at)
-    if intent != ENABLE_NOW:
-        # Held off: a poll sends the enable when it is due
-        return
-    # Stopped and disabled. Enable the pump again so its schedules run,
-    # unless the report that showed the stop also shows a reason not to.
-    if blocker := enable_blocker(fields):
-        raise HomeAssistantError(
-            f"{stopped_text} the pump was not enabled again as {blocker}. Its "
-            "schedules won't run while it is disabled. Home Assistant tries "
-            "again on a later poll, or enable it in the Pentair Home app"
+        fields = device["fields"]
+        if (confirmed_at := last_report(device)) is not None:
+            state.owes_after = max(state.owes_after or 0, confirmed_at)
+        if intent != ENABLE_NOW:
+            # Held off: a poll sends the enable when it is due
+            return
+        # Stopped and disabled. Enable the pump again so its schedules run,
+        # unless the report that showed the stop also shows a reason not to.
+        if blocker := enable_blocker(fields):
+            raise HomeAssistantError(
+                f"{stopped_text} the pump was not enabled again as {blocker}. Its "
+                "schedules won't run while it is disabled. Home Assistant tries "
+                "again on a later poll, or enable it in the Pentair Home app"
+            )
+        await _async_enable(
+            hass, coordinator, stopped_text, state, verify_timeout, verify_interval
         )
-    await _async_enable(
-        hass, coordinator, stopped_text, state, verify_timeout, verify_interval
-    )
+
+    finally:
+        state.stop_started = None
+        state.settled = None
 
 
 async def _async_enable(

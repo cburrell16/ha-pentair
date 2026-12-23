@@ -2229,3 +2229,291 @@ async def test_a_heater_off_time_ahead_of_a_stepped_back_clock_is_taken_as_now(
         await _poll(hass, entry)
         await _switch(hass, QUICK_CLEAN, False)
     assert _commands(client) == ["6", "5"]
+
+
+# A stop Home Assistant may have cut off: a saved stop start flags the hold
+# that follows, and changes nothing that is sent
+
+STORE = "pentair_cloud.pump_run"
+
+
+def _saved(hass_storage: dict[str, Any]) -> dict[str, Any]:
+    return hass_storage[STORE]["data"][INTELLICONNECT_ID]
+
+
+def _seed(hass_storage: dict[str, Any], **item: Any) -> None:
+    hass_storage[STORE] = {
+        "version": 1,
+        "key": STORE,
+        "data": {INTELLICONNECT_ID: item},
+    }
+
+
+async def test_a_stop_saves_its_start_but_not_its_enable_until_it_ends(
+    hass: HomeAssistant, client: FieldPump, hass_storage: dict[str, Any]
+) -> None:
+    entry = await setup_integration(hass, client)
+    await _poll(hass, entry)
+    entered, release = threading.Event(), threading.Event()
+    original = client.update_device
+
+    def held(device_id: str, fields: dict[str, str]) -> Any:
+        if fields.get("c1") == "6":
+            entered.set()
+            release.wait(5)
+        return original(device_id, fields)
+
+    with patch.object(client, "update_device", held):
+        task = hass.async_create_task(_switch(hass, QUICK_CLEAN, False))
+        try:
+            assert await hass.async_add_executor_job(entered.wait, 5)
+            for _ in range(200):
+                if hass_storage.get(STORE) and _saved(hass_storage)["stop_started"]:
+                    break
+                await asyncio.sleep(0.01)
+            saved = _saved(hass_storage)
+            # The start is on disk while the stop goes out; its owed enable
+            # is not, though it is set in memory
+            assert saved["stop_started"] == client.clock_ms
+            assert _state(hass).owes_enable is True
+            assert saved["owes_enable"] is False
+            assert saved["held_since"] is None
+            # Nor does any other save while the stop is unconfirmed
+            pump_run_control._async_save(hass)
+            await hass.async_block_till_done()
+            for _ in range(20):
+                await asyncio.sleep(0.01)
+            assert _saved(hass_storage)["owes_enable"] is False
+        finally:
+            release.set()
+        await task
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert _commands(client) == ["6", "5"]
+    # The save when the command ends lands last, and clears the start
+    saved = _saved(hass_storage)
+    assert saved["stop_started"] is None
+    assert saved["owes_enable"] is False
+    assert _state(hass).stop_started is None
+
+
+async def test_a_running_command_saves_another_devices_owed_fields_as_settled(
+    hass: HomeAssistant, client: FieldPump, hass_storage: dict[str, Any]
+) -> None:
+    entry = await setup_integration(hass, client)
+    # Another pump mid-stop: its enable set in memory, not yet confirmed
+    other = RunState(owes_enable=True, owes_after=1, held_since=2, hold="pump_off")
+    other.settled = (False, None, None, None, None, None)
+    hass.data.setdefault(DATA_RUN, {})["other-device"] = other
+    client.state.update({"ifs1": "4", "ifs2": "0", "ifs4": "0"})
+    await _poll(hass, entry)
+    saved = hass_storage[STORE]["data"]["other-device"]
+    assert saved["owes_enable"] is False
+    assert saved["held_since"] is None
+    # This pump's own hold, from no command, is saved as it is
+    assert _saved(hass_storage)["owes_enable"] is True
+
+
+async def test_a_restart_after_a_cut_off_stop_flags_the_hold_and_sends_nothing(
+    hass: HomeAssistant, client: FieldPump, hass_storage: dict[str, Any]
+) -> None:
+    _seed(hass_storage, owes_enable=False, stop_started=client.clock_ms - 30_000)
+    client.state.update({"ifs1": "4", "ifs2": "0", "ifs4": "0"})
+    entry = await setup_integration(hass, client)
+    await _poll(hass, entry)
+    state = _state(hass)
+    attributes = hass.states.get(HELD_UNTIL).attributes
+    assert attributes["hold"] == "pump_off"
+    assert attributes["interrupted"] is True
+    assert state.stop_started is None
+    assert client.writes == []
+    # The same hold as a disable in the app: enabled once it ends
+    client.clock_ms = state.enable_at
+    await _poll(hass, entry)
+    await _poll(hass, entry)
+    assert _commands(client) == ["5"]
+    assert hass.states.get(HELD_UNTIL).attributes["interrupted"] is False
+
+
+async def test_resume_ends_an_interrupted_hold(
+    hass: HomeAssistant, client: FieldPump, hass_storage: dict[str, Any]
+) -> None:
+    _seed(hass_storage, stop_started=client.clock_ms - 30_000)
+    client.state.update({"ifs1": "4", "ifs2": "0", "ifs4": "0"})
+    entry = await setup_integration(hass, client)
+    await _poll(hass, entry)
+    assert hass.states.get(HELD_UNTIL).attributes["interrupted"] is True
+    await hass.services.async_call(
+        "button", "press", {ATTR_ENTITY_ID: RESUME}, blocking=True
+    )
+    assert _commands(client)[-1:] == ["5"]
+    assert hass.states.get(HELD_UNTIL).attributes["interrupted"] is False
+
+
+async def test_a_saved_stop_start_with_the_pump_enabled_flags_nothing(
+    hass: HomeAssistant, client: FieldPump, hass_storage: dict[str, Any]
+) -> None:
+    _seed(hass_storage, stop_started=client.clock_ms - 30_000)
+    entry = await setup_integration(hass, client)
+    await _poll(hass, entry)
+    state = _state(hass)
+    assert state.stop_started is None
+    assert state.owes_enable is False
+    assert hass.states.get(HELD_UNTIL).attributes["interrupted"] is False
+    assert client.writes == []
+
+
+@pytest.mark.parametrize("first", ["turning", "stale"])
+async def test_a_saved_stop_start_waits_for_a_report_that_settles_it(
+    hass: HomeAssistant,
+    client: FieldPump,
+    hass_storage: dict[str, Any],
+    first: str,
+) -> None:
+    _seed(hass_storage, stop_started=client.clock_ms - 30_000)
+    if first == "turning":
+        # Disabled, still spinning down: no hold starts yet
+        client.state.update({"ifs1": "4", "ifs2": "0", "ifs4": "900"})
+    else:
+        client.state.update({"ifs1": "4", "ifs2": "0", "ifs4": "0"})
+        client.report_age_ms = 3_600_000
+    entry = await setup_integration(hass, client)
+    await _poll(hass, entry)
+    assert _state(hass).stop_started is not None
+    assert _state(hass).owes_enable is False
+    client.state.update({"ifs4": "0"})
+    client.report_age_ms = 0
+    await _poll(hass, entry)
+    assert hass.states.get(HELD_UNTIL).attributes["interrupted"] is True
+    assert _state(hass).stop_started is None
+    assert client.writes == []
+
+
+@pytest.mark.parametrize("hold", ["pump_off", "schedule"])
+@pytest.mark.parametrize("marker", [False, True])
+async def test_a_confirmed_hold_across_a_restart_is_unchanged_by_a_stop_start(
+    hass: HomeAssistant,
+    client: FieldPump,
+    hass_storage: dict[str, Any],
+    hold: str,
+    marker: bool,
+) -> None:
+    due = client.clock_ms + 600_000
+    _seed(
+        hass_storage,
+        owes_enable=True,
+        owes_after=client.clock_ms - 60_000,
+        enable_at=due,
+        held_since=client.clock_ms - 120_000,
+        hold=hold,
+        stop_started=client.clock_ms - 30_000 if marker else None,
+    )
+    client.state.update({"ifs1": "4", "ifs2": "0", "ifs4": "0"})
+    entry = await setup_integration(hass, client)
+    await _poll(hass, entry)
+    state = _state(hass)
+    assert state.enable_at == due
+    assert state.stop_started is None
+    attributes = hass.states.get(HELD_UNTIL).attributes
+    assert attributes["hold"] == hold
+    assert attributes["interrupted"] is False
+    assert _commands(client) == []
+    client.clock_ms = due
+    await _poll(hass, entry)
+    await _poll(hass, entry)
+    assert _commands(client) == ["5"]
+
+
+async def test_a_saved_stop_start_ahead_of_now_is_still_only_a_flag(
+    hass: HomeAssistant, client: FieldPump, hass_storage: dict[str, Any]
+) -> None:
+    _seed(hass_storage, stop_started=client.clock_ms + 86_400_000)
+    client.state.update({"ifs1": "4", "ifs2": "0", "ifs4": "0"})
+    entry = await setup_integration(hass, client)
+    await _poll(hass, entry)
+    state = _state(hass)
+    assert hass.states.get(HELD_UNTIL).attributes["interrupted"] is True
+    assert state.enable_at - client.clock_ms <= HOLD * 1000
+    assert client.writes == []
+
+
+async def test_an_enabled_report_from_before_the_stop_keeps_its_start(
+    hass: HomeAssistant, client: FieldPump, hass_storage: dict[str, Any]
+) -> None:
+    _seed(hass_storage, stop_started=client.clock_ms - 30_000)
+    # Fresh enough to trust, but made before the stop began
+    client.report_age_ms = 60_000
+    entry = await setup_integration(hass, client)
+    await _poll(hass, entry)
+    assert _state(hass).stop_started is not None
+    client.report_age_ms = 0
+    client.state.update({"ifs1": "4", "ifs2": "0", "ifs4": "0"})
+    await _poll(hass, entry)
+    assert hass.states.get(HELD_UNTIL).attributes["interrupted"] is True
+    assert client.writes == []
+
+
+async def test_a_debt_a_running_command_settled_is_not_saved_back(
+    hass: HomeAssistant, client: FieldPump, hass_storage: dict[str, Any]
+) -> None:
+    # Held off, then enabled in the app: the next command's fresh read clears
+    # what is owed, and a save while it still runs must not write it back
+    client.state.update({"ifs1": "4", "ifs2": "0", "ifs4": "0"})
+    entry = await setup_integration(hass, client)
+    await _poll(hass, entry)
+    assert _state(hass).owes_enable is True
+    client.clock_ms += 60_000
+    client.state.update({"ifs1": "10"})
+    entered, release = threading.Event(), threading.Event()
+    original = client.update_device
+
+    def held(device_id: str, fields: dict[str, str]) -> Any:
+        if "c1" in fields:
+            entered.set()
+            release.wait(5)
+        return original(device_id, fields)
+
+    with patch.object(client, "update_device", held):
+        task = hass.async_create_task(_switch(hass, QUICK_CLEAN, True))
+        try:
+            assert await hass.async_add_executor_job(entered.wait, 5)
+            assert _state(hass).owes_enable is False
+            # Another pump's change saves every device meanwhile
+            pump_run_control._async_save(hass)
+            for _ in range(200):
+                await asyncio.sleep(0.01)
+                if _saved(hass_storage)["owes_enable"] is False:
+                    break
+            assert _saved(hass_storage)["owes_enable"] is False
+        finally:
+            release.set()
+        await task
+
+
+async def test_a_confirmed_stops_enable_is_saved_while_it_is_sent(
+    hass: HomeAssistant, client: FieldPump, hass_storage: dict[str, Any]
+) -> None:
+    entry = await setup_integration(hass, client)
+    await _poll(hass, entry)
+    entered, release = threading.Event(), threading.Event()
+    original = client.update_device
+
+    def held(device_id: str, fields: dict[str, str]) -> Any:
+        if fields.get("c1") == "5":
+            entered.set()
+            release.wait(5)
+        return original(device_id, fields)
+
+    with patch.object(client, "update_device", held):
+        task = hass.async_create_task(_switch(hass, QUICK_CLEAN, False))
+        try:
+            assert await hass.async_add_executor_job(entered.wait, 5)
+            # The stop is confirmed: a save now keeps its owed enable
+            pump_run_control._async_save(hass)
+            for _ in range(200):
+                await asyncio.sleep(0.01)
+                if _saved(hass_storage)["owes_enable"] is True:
+                    break
+            assert _saved(hass_storage)["owes_enable"] is True
+        finally:
+            release.set()
+        await task

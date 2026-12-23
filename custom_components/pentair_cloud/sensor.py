@@ -41,7 +41,13 @@ from .clw1 import (
 from .const import DOMAIN, SECRET_FIELDS
 from .entity import PentairEntity
 from .helpers import convert_timestamp, get_field_value
-from .pump_run_control import held_since, hold_kind, hold_until, run_state_signal
+from .pump_run_control import (
+    held_since,
+    hold_interrupted,
+    hold_kind,
+    hold_until,
+    run_state_signal,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -289,6 +295,9 @@ class PentairPumpHoldSensorEntity(PentairEntity, SensorEntity):
             # pump_off: turned off in Home Assistant or the app; schedule: a
             # stop during a scheduled run, held until the windows close
             "hold": hold_kind(self.hass, self._device_id),
+            # True: the hold followed a stop Home Assistant may have cut off
+            # by stopping or restarting; held as turned off all the same
+            "interrupted": hold_interrupted(self.hass, self._device_id),
         }
 
 
