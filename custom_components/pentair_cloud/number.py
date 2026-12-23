@@ -18,7 +18,7 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import PentairConfigEntry
-from .entity import PentairEntity
+from .entity import PentairEntity, StaleRefreshEntity
 from .pump import MAX_RPM, MIN_RPM, PUMP_PROGRAMS, PumpProgram, requested_rpm, speed
 from .pump_control import async_set_program_speed
 from .pump_run import manual_program
@@ -107,7 +107,7 @@ async def async_setup_entry(
     async_add_entities([*entities, *targets])
 
 
-class PentairProgramSpeedEntity(PentairEntity, NumberEntity):
+class PentairProgramSpeedEntity(StaleRefreshEntity, NumberEntity):
     """IntelliConnect pump program speed.
 
     Unavailable while the device's fields can't be trusted or the speed isn't

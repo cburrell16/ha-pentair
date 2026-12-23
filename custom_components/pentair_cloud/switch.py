@@ -3,25 +3,22 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
 import time
 from typing import Any
 
 from homeassistant.components.switch import SwitchEntity, SwitchEntityDescription
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from homeassistant.helpers.event import async_track_point_in_utc_time
-from homeassistant.util import dt as dt_util
 
 from . import PentairConfigEntry
-from .entity import PentairEntity
+from .entity import StaleRefreshEntity
 from .pump_run import RUN_PROGRAMS, RunProgram, is_running, nickname, pump_enabled
 from .pump_run_control import (
     async_run_program,
     async_set_pump_enabled,
     settle_from_report,
 )
-from .relay import RELAY_1, STALE_REPORT, Relay, is_on, last_report, report_blocker
+from .relay import RELAY_1, Relay, is_on, report_blocker
 from .relay_control import async_set_relay
 
 # Commands are serialized per relay in relay_control
@@ -152,62 +149,7 @@ def _program_description(
     )
 
 
-class _StaleRefreshEntity(PentairEntity):
-    """An entity whose availability follows the age of the device's report."""
-
-    _unsub_stale: CALLBACK_TYPE | None = None
-
-    async def async_added_to_hass(self) -> None:
-        """Schedule the first stale-report refresh."""
-        await super().async_added_to_hass()
-        self.async_on_remove(self._cancel_stale)
-        self._schedule_stale()
-
-    @callback
-    def _handle_coordinator_update(self) -> None:
-        """Write the new state and reschedule the stale-report refresh."""
-        self._schedule_stale()
-        super()._handle_coordinator_update()
-
-    @callback
-    def _cancel_stale(self) -> None:
-        if self._unsub_stale is not None:
-            self._unsub_stale()
-            self._unsub_stale = None
-
-    @callback
-    def _schedule_stale(self) -> None:
-        """Write the state again once the last report passes the stale limit.
-
-        Availability is only evaluated when the state is written, and polls
-        are 30 seconds apart, so without this the switch would show available
-        for up to a poll after commands start refusing.
-        """
-        self._cancel_stale()
-        if (delivered := last_report(self.get_device())) is None:
-            return
-        now = time.time()
-        # Just past the limit, which commands compare in whole milliseconds
-        stale_at = delivered / 1000 + STALE_REPORT + 0.01
-        if stale_at <= now:
-            return  # Already stale, which the state just written shows
-        # A report time from the future would be past what a datetime can
-        # hold; checking again a stale limit from now is enough
-        stale_at = min(stale_at, now + STALE_REPORT)
-
-        @callback
-        def _stale(_now: datetime) -> None:
-            self._unsub_stale = None
-            # Checks again if the report is still fresh, as after a capped wait
-            self._schedule_stale()
-            self.async_write_ha_state()
-
-        self._unsub_stale = async_track_point_in_utc_time(
-            self.hass, _stale, dt_util.utc_from_timestamp(stale_at)
-        )
-
-
-class PentairRelaySwitchEntity(_StaleRefreshEntity, SwitchEntity):
+class PentairRelaySwitchEntity(StaleRefreshEntity, SwitchEntity):
     """IntelliConnect relay switch.
 
     On sets the relay's mode to on, unless its schedule already has it on and
@@ -253,7 +195,7 @@ class PentairRelaySwitchEntity(_StaleRefreshEntity, SwitchEntity):
         )
 
 
-class PentairProgramSwitchEntity(_StaleRefreshEntity, SwitchEntity):
+class PentairProgramSwitchEntity(StaleRefreshEntity, SwitchEntity):
     """IntelliConnect pump program switch.
 
     On runs the program. Off stops the pump and enables it again, so the
@@ -298,7 +240,7 @@ class PentairProgramSwitchEntity(_StaleRefreshEntity, SwitchEntity):
         )
 
 
-class PentairPumpEnabledSwitchEntity(_StaleRefreshEntity, SwitchEntity):
+class PentairPumpEnabledSwitchEntity(StaleRefreshEntity, SwitchEntity):
     """IntelliConnect pump enabled switch.
 
     Off stops the pump and leaves it disabled, so no schedule runs, for

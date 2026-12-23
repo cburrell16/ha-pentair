@@ -27,6 +27,7 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import PentairConfigEntry
@@ -40,7 +41,7 @@ from .clw1 import (
 from .const import DOMAIN, SECRET_FIELDS
 from .entity import PentairEntity
 from .helpers import convert_timestamp, get_field_value
-from .pump_run_control import held_since, hold_kind, hold_until
+from .pump_run_control import held_since, hold_kind, hold_until, run_state_signal
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -253,6 +254,22 @@ class PentairPumpHoldSensorEntity(PentairEntity, SensorEntity):
     Unknown while no hold is set. Its ``held_since`` attribute says when the
     hold began, for an alert on a long one.
     """
+
+    async def async_added_to_hass(self) -> None:
+        """Write the state again whenever the remembered hold changes.
+
+        A command changes the hold after its last refresh, and a poll sees a
+        disable in the app after this entity has written: without this, the
+        sensor would show the old hold until the next poll.
+        """
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                run_state_signal(self._device_id),
+                self.async_write_ha_state,
+            )
+        )
 
     @property
     def native_value(self) -> datetime | None:

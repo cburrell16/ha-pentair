@@ -12,6 +12,13 @@ from pypentair import PentairApiException
 import pytest
 import requests
 
+try:
+    from pytest_homeassistant.common import async_fire_time_changed_exact
+except ImportError:
+    from pytest_homeassistant_custom_component.common import (
+        async_fire_time_changed_exact,
+    )
+
 from custom_components.pentair_cloud import (
     field_control,
     number,
@@ -28,6 +35,7 @@ from homeassistant.const import ATTR_ENTITY_ID
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
+from homeassistant.util import dt as dt_util
 
 from tests.conftest import (
     INTELLICONNECT_ID,
@@ -657,3 +665,45 @@ async def test_speed_refused_right_after_a_heater_off(
         with pytest.raises(HomeAssistantError, match="moments ago"):
             await _set(hass, 2000)
     assert client.writes == []
+
+
+async def test_a_program_speed_goes_unavailable_when_its_report_goes_stale(
+    hass: HomeAssistant, client: FakeIntelliConnect
+) -> None:
+    """Without waiting for a poll, as for the switches."""
+    entry = await setup_integration(hass, client)
+    coordinator = entry.runtime_data.device_coordinators[0]
+    coordinator.update_interval = None
+    coordinator._unschedule_refresh()
+    client.reports = False
+    delivered = client._delivered
+    assert delivered is not None
+    assert hass.states.get(ENTITY).state == "1600"
+    # At the limit it is still available, as writes still act then
+    client.clock_ms = delivered + 180_000
+    async_fire_time_changed_exact(
+        hass, dt_util.utc_from_timestamp(delivered / 1000 + 180), fire_all=True
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get(ENTITY).state == "1600"
+    # Within a moment of writes starting to refuse
+    client.clock_ms = delivered + 180_011
+    async_fire_time_changed_exact(
+        hass, dt_util.utc_from_timestamp(delivered / 1000 + 180.011), fire_all=True
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get(ENTITY).state == "unavailable"
+    # A fresh report makes it available again, and the timer is set anew
+    client.reports = True
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert hass.states.get(ENTITY).state == "1600"
+    fresh = client._delivered
+    assert fresh > delivered
+    client.reports = False
+    client.clock_ms = fresh + 180_011
+    async_fire_time_changed_exact(
+        hass, dt_util.utc_from_timestamp(fresh / 1000 + 180.011), fire_all=True
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get(ENTITY).state == "unavailable"

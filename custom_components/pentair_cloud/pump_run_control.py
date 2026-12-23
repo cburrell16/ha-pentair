@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 from homeassistant.util.hass_dict import HassKey
@@ -246,9 +247,39 @@ def _saved_int(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
+def run_state_signal(device_id: str) -> str:
+    """Return the signal sent when a device's remembered state may have changed.
+
+    Entities that show it (the held-until sensor) write their state again on
+    it: a command changes the hold after its last refresh has notified them,
+    and a poll sees a disable in the app after they have written.
+    """
+    return f"{DOMAIN}_pump_run_state_{device_id}"
+
+
+@callback
+def _async_notify(hass: HomeAssistant) -> None:
+    for device_id in hass.data.get(DATA_RUN, {}):
+        async_dispatcher_send(hass, run_state_signal(device_id))
+
+
 @callback
 def _async_save(hass: HomeAssistant) -> None:
-    """Save the states now, in a task. Commands are rare, so writes are too."""
+    """Save the states now, in a task. Commands are rare, so writes are too.
+
+    Every change to what is remembered is saved, so this is also where the
+    entities that show it are told.
+
+    A command's state is saved once it ends, not before its write. If Home
+    Assistant stops in the seconds between a stop going out and that save,
+    a restart doesn't know the enable is owed: it reads the stopped pump as
+    disabled in the app and holds it, which the held-until sensor shows,
+    and Resume schedule ends. Saving before the write was tried: waiting on
+    the save opened a window in which the pump, the heater, the schedule or
+    a shutdown could change what the command had checked, each needing its
+    own recheck, for a gap this rare and this visible.
+    """
+    _async_notify(hass)
     if (store := hass.data.get(DATA_STORE)) is None:
         return
 
@@ -656,6 +687,21 @@ async def _async_pump_on(
     _settle(state, device)
     fields = device["fields"]
     if from_poll and _due(state, device) != ("enable",):
+        return
+    if (
+        pump_enabled(fields) is True
+        and state.unconfirmed in (None, ENABLE)
+        and state.owes_enable
+        and state.owes_after is not None
+        and not reported_after(device, state.owes_after)
+    ):
+        # A report older than the stop, still fresh, may be from before the
+        # stop acted: it doesn't show the pump enabled now. As for Resume,
+        # the hold ends and the enable is due at once: a poll sends it once a
+        # report newer than the stop shows the pump disabled, and drops it
+        # once one shows it enabled
+        state.enable_at = _now_ms()
+        state.held_since = None
         return
     if pump_enabled(fields) is True and state.unconfirmed in (None, ENABLE):
         state.owes_enable = False

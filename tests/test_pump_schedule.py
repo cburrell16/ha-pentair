@@ -370,6 +370,24 @@ async def test_stop_outside_its_window_enables_at_once(
     assert _commands(client) == ["6", "5"]
 
 
+async def test_renewing_a_hold_shows_on_the_sensor_without_a_poll(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    from homeassistant.util import dt as dt_util
+
+    entry = await setup_integration(hass, client)
+    await _switch(hass, PUMP_ENABLED, False)
+    await _poll(hass, entry)
+    first = hass.states.get(HELD_UNTIL).state
+    client.clock_ms += 3_600_000
+    await _poll(hass, entry)
+    await _switch(hass, PUMP_ENABLED, False)
+    await hass.async_block_till_done()
+    want = dt_util.utc_from_timestamp(_state(hass).enable_at / 1000).isoformat()
+    assert want != first
+    assert hass.states.get(HELD_UNTIL).state == want
+
+
 async def test_start_refused_while_held_says_how_to_end_it(
     hass: HomeAssistant, client: FieldPump
 ) -> None:
@@ -424,6 +442,31 @@ async def test_pump_on_ends_the_hold(hass: HomeAssistant, client: FieldPump) -> 
     assert _commands(client) == ["6", "5"]
 
 
+async def test_a_restart_before_a_stop_is_saved_holds_the_pump_for_resume(
+    hass: HomeAssistant, client: FieldPump, hass_storage: dict[str, Any]
+) -> None:
+    # The gap left open: a stop's owed enable is saved once the command ends.
+    # If Home Assistant stops before that, the restart finds nothing owed and
+    # the stopped pump disabled, as after a disable in the app. It is held,
+    # the held-until sensor says so, and Resume schedule enables it
+    hass_storage.pop("pentair_cloud.pump_run", None)
+    client.state.update({"ifs1": "4", "ifs2": "0", "ifs4": "0"})
+    seen = client.clock_ms
+    entry = await setup_integration(hass, client)
+    await _poll(hass, entry)
+    await hass.async_block_till_done()
+    state = _state(hass)
+    assert client.writes == []
+    assert state.owes_enable is True
+    assert state.enable_at - seen <= HOLD * 1000 + 2000
+    assert hass.states.get(HELD_UNTIL).attributes["hold"] == "pump_off"
+    await hass.services.async_call(
+        "button", "press", {ATTR_ENTITY_ID: RESUME}, blocking=True
+    )
+    assert _commands(client)[-1:] == ["5"]
+    assert "6" not in _commands(client)
+
+
 async def test_a_disable_in_the_app_is_held(
     hass: HomeAssistant, client: FieldPump
 ) -> None:
@@ -436,8 +479,8 @@ async def test_a_disable_in_the_app_is_held(
     assert client.writes == []
     assert state.enable_at is not None
     assert state.enable_at - seen <= HOLD * 1000 + 2000
-    # The sensor was written before the poll saw the disable: shown by the next
-    await _poll(hass, entry)
+    # Shown by the same poll, though the sensor wrote before it saw the disable
+    await hass.async_block_till_done()
     assert hass.states.get(HELD_UNTIL).attributes["hold"] == "pump_off"
     # Enabled again in the app: nothing owed
     client.state.update({"ifs1": "10"})

@@ -30,6 +30,7 @@ from custom_components.pentair_cloud.pump_run import (
 )
 from custom_components.pentair_cloud.pump_run_control import (
     DATA_RUN,
+    ENABLE_RETRY,
     RunState,
     async_run_program,
 )
@@ -47,6 +48,7 @@ from tests.conftest import (
 )
 
 QUICK_CLEAN = "switch.pool_program_3_quick_clean"
+PUMP_ENABLED = "switch.pool_pump_enabled"
 ENABLED_SENSOR = "binary_sensor.pool_pump_enabled"
 FAST = {"verify_timeout": 0.3, "verify_interval": 0.01}
 NAMES = ("Normal circulation", "Daily Skim", "Quick clean", "In floor cleaning")
@@ -1169,3 +1171,58 @@ async def test_refused_stop_write_owes_nothing(hass: HomeAssistant) -> None:
     assert state.unconfirmed_written is None
     assert state.owes_enable is False
     assert state.owes_after is None
+
+
+async def test_pump_on_with_an_older_enabled_report_sends_the_enable(
+    hass: HomeAssistant, client: FakePump
+) -> None:
+    # After a stop whose enable Pentair refused, a poll returns a report older
+    # than the one that showed the stop, still fresh, enabled. Pump enabled on
+    # must not take it as enabled: the pump may still be disabled
+    pump = FakePump(menu="3", rpm="2850")
+    entry = await setup_integration(hass, pump)
+    before_stop = pump._delivered
+    original = pump.update_device
+
+    def refuse_enable(device_id: str, fields: dict[str, str]) -> Any:
+        if fields["c1"] == "5":
+            pump.writes.append(fields)
+            response = requests.Response()
+            response.status_code = 400
+            raise requests.HTTPError(response=response)
+        return original(device_id, fields)
+
+    with (
+        patch.object(pump, "update_device", refuse_enable),
+        pytest.raises(HomeAssistantError, match="schedules won't run"),
+    ):
+        await _call(hass, "turn_off")
+    confirming = pump._delivered
+    assert confirming - 1 > before_stop
+    stopped_state = dict(pump.state)
+    pump.state.update({"ifs1": "10", "ifs2": "3", "ifs4": "2850"})
+    pump.reports = False
+    pump._delivered = confirming - 1
+    await entry.runtime_data.device_coordinators[0].async_refresh()
+    await hass.async_block_till_done()
+    sent = len(pump.writes)
+    # Pump enabled on, while that older report is the latest: not taken as
+    # enabled, so the enable stays owed, now due at once, and the hold ends
+    await _call(hass, "turn_on", PUMP_ENABLED)
+    state = _state(hass)
+    assert state.owes_enable is True
+    assert state.held_since is None
+    assert state.enable_at is not None
+    assert state.enable_at <= client.clock_ms + 5000
+    # The current report shows the pump disabled: a poll enables it, once the
+    # wait after the refused enable has passed
+    pump.state.update(stopped_state)
+    pump.reports = True
+    # Home Assistant's clock here is the fixture client's
+    client.clock_ms += ENABLE_RETRY * 1000 + 1000
+    pump.clock_ms = client.clock_ms
+    await entry.runtime_data.device_coordinators[0].async_refresh()
+    # The poll sends the enable in a task of its own, after the save
+    await hass.async_block_till_done(wait_background_tasks=True)
+    # Sent; its confirmation is as for any enable, tested elsewhere
+    assert _commands(pump)[sent:] == ["5"]
