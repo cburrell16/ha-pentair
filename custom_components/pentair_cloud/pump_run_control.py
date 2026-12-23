@@ -105,6 +105,11 @@ ENABLE_AFTER_HOLD: Final = "hold"
 # maintenance job, short enough that a forgotten pump isn't off for a day.
 # Turning it off again starts the hold again.
 HOLD: Final = 4 * 3600
+# What a hold is for, as the held-until sensor reports it: the pump turned off
+# (in Home Assistant or the app), or a stop during a scheduled run, held until
+# the windows close. Alerts about a pump left off want only the first.
+HOLD_PUMP_OFF: Final = "pump_off"
+HOLD_SCHEDULE: Final = "schedule"
 # The longest a stop in a program's own schedule window is held, for windows
 # that cover the whole day. Not `HOLD`: a window can be longer than that
 # (six hours, say), and ending the hold inside it would let the schedule
@@ -152,6 +157,9 @@ class RunState:
     enable_at: int | None = None
     # When the pump was last held off, in epoch ms by Home Assistant's clock
     held_since: int | None = None
+    # What the hold is for, `HOLD_PUMP_OFF` or `HOLD_SCHEDULE`; read only
+    # while held_since is set
+    hold: str | None = None
     # A command started from a poll is on its way, so polls start no other
     starting: bool = False
     # An enable a poll sent that failed is tried again after this
@@ -220,6 +228,9 @@ async def _async_load_states(hass: HomeAssistant) -> None:
         state.owes_after = _saved_int(item.get("owes_after"))
         state.enable_at = _saved_int(item.get("enable_at"))
         state.held_since = _saved_int(item.get("held_since"))
+        # A hold saved before the kind was, or an unknown kind: not known
+        hold = item.get("hold")
+        state.hold = hold if hold in (HOLD_PUMP_OFF, HOLD_SCHEDULE) else None
         heater_off_at = _saved_int(item.get("heater_off_at"))
         # One later than now was saved with a clock running ahead (or this
         # clock now runs behind): taken as now, so the wait still applies
@@ -248,6 +259,7 @@ def _async_save(hass: HomeAssistant) -> None:
                 "owes_after": state.owes_after,
                 "enable_at": state.enable_at,
                 "held_since": state.held_since,
+                "hold": state.hold,
                 "heater_off_at": state.heater_off_at,
                 "heater_off_report": state.heater_off_report,
                 "heater_off_seen": state.heater_off_seen,
@@ -496,6 +508,7 @@ def _watch_disable(state: RunState, device: dict) -> None:
     state.owes_after = last_report(device)
     state.enable_at = now + HOLD * 1000
     state.held_since = now
+    state.hold = HOLD_PUMP_OFF
     _LOGGER.info(
         "The pump reads disabled, not by Home Assistant; it is enabled again in "
         "%s hours unless turned off again",
@@ -716,6 +729,7 @@ async def _async_pump_off(
         state.owes_after = max(state.owes_after or 0, last_report(device) or 0)
         state.enable_at = now + HOLD * 1000
         state.held_since = now
+        state.hold = HOLD_PUMP_OFF
         return
     await _async_stop_checked(
         hass,
@@ -1056,6 +1070,15 @@ def held_since(hass: HomeAssistant, device_id: str) -> int | None:
     if hold_until(hass, device_id) is None:
         return None
     return hass.data[DATA_RUN][device_id].held_since
+
+
+def hold_kind(hass: HomeAssistant, device_id: str) -> str | None:
+    """Return what the pump is held off for, or None if it isn't held or the
+    kind is not known.
+    """
+    if held_since(hass, device_id) is None:
+        return None
+    return hass.data[DATA_RUN][device_id].hold
 
 
 def hold_until(hass: HomeAssistant, device_id: str) -> int | None:
@@ -1459,19 +1482,32 @@ async def _async_stop(
         )
     _check_can_send(coordinator, prefix)
 
-    owed = (state.owes_enable, state.owes_after, state.enable_at, state.held_since)
+    owed = (
+        state.owes_enable,
+        state.owes_after,
+        state.enable_at,
+        state.held_since,
+        state.hold,
+    )
     # Set before the write, so a stop cut short by a reload is still owed
     # its enable, which a poll then sends once the stop shows and it is due
     state.owes_enable = True
     state.owes_after = _now_ms()
     state.enable_at = _enable_at(intent, fields)
     state.held_since = None if intent == ENABLE_NOW else _now_ms()
+    state.hold = HOLD_SCHEDULE if intent == ENABLE_AFTER_SCHEDULE else HOLD_PUMP_OFF
     try:
         device = await _async_send(
             hass, coordinator, state, STOP, stopped, verify_timeout, verify_interval
         )
     except _WriteNotApplied as err:
-        state.owes_enable, state.owes_after, state.enable_at, state.held_since = owed
+        (
+            state.owes_enable,
+            state.owes_after,
+            state.enable_at,
+            state.held_since,
+            state.hold,
+        ) = owed
         raise HomeAssistantError(f"{prefix}: {err}, nothing changed") from err
     except _NotConfirmed as err:
         # The pump is not enabled now: a stop still on its way would disable

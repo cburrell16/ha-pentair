@@ -40,7 +40,7 @@ from .clw1 import (
 from .const import DOMAIN, SECRET_FIELDS
 from .entity import PentairEntity
 from .helpers import convert_timestamp, get_field_value
-from .pump_run_control import held_since, hold_until
+from .pump_run_control import held_since, hold_kind, hold_until
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -263,12 +263,15 @@ class PentairPumpHoldSensorEntity(PentairEntity, SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        """Return when the hold began."""
+        """Return when the hold began, and what it is for."""
         since = held_since(self.hass, self._device_id)
         return {
             "held_since": None
             if since is None
-            else convert_timestamp(since).isoformat()
+            else convert_timestamp(since).isoformat(),
+            # pump_off: turned off in Home Assistant or the app; schedule: a
+            # stop during a scheduled run, held until the windows close
+            "hold": hold_kind(self.hass, self._device_id),
         }
 
 

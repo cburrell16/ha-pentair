@@ -305,6 +305,61 @@ async def test_stop_in_windows_covering_the_day_is_held_at_most_a_day(
     assert abs(_state(hass).enable_at - (stopped + WINDOW_HOLD_MAX * 1000)) <= 5000
 
 
+async def test_the_held_until_sensor_says_what_the_hold_is_for(
+    hass: HomeAssistant, client: FieldPump, hass_storage: dict[str, Any]
+) -> None:
+    # Program 3 is scheduled 07:30 to 09:00: a stop in it is a schedule hold
+    client.state.update(schedule(("1", "1", "2", "1"), {3: (450, 540)}))
+    entry = await setup_integration(hass, client)
+    assert hass.states.get(HELD_UNTIL).attributes["hold"] is None
+    await _switch(hass, QUICK_CLEAN, False)
+    await _poll(hass, entry)
+    assert hass.states.get(HELD_UNTIL).attributes["hold"] == "schedule"
+    await hass.async_block_till_done()
+    saved = hass_storage["pentair_cloud.pump_run"]["data"][INTELLICONNECT_ID]
+    assert saved["hold"] == "schedule"
+    # Turning the pump off makes it a pump-off hold
+    await _switch(hass, PUMP_ENABLED, False)
+    await _poll(hass, entry)
+    attrs = hass.states.get(HELD_UNTIL).attributes
+    assert attrs["hold"] == "pump_off"
+    assert attrs["held_since"] is not None
+    # Resume ends the hold, and the kind with it
+    await hass.services.async_call(
+        "button", "press", {ATTR_ENTITY_ID: RESUME}, blocking=True
+    )
+    await _poll(hass, entry)
+    await _poll(hass, entry)
+    assert hass.states.get(HELD_UNTIL).attributes["hold"] is None
+
+
+async def test_a_refused_stop_keeps_the_hold_it_had(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # A pump-off hold already owed (set directly: the pump reads running, so
+    # a stop is sent), then a stop in Quick clean's window that Pentair refuses
+    client.state.update(schedule(("1", "1", "2", "1"), {3: (450, 540)}))
+    client.state.update({"ifs2": "3", "ifs4": "2850"})
+    await setup_integration(hass, client)
+    state = pump_run_control._state(hass, INTELLICONNECT_ID)
+    state.owes_enable = True
+    state.enable_at = client.clock_ms + HOLD * 1000
+    state.held_since = client.clock_ms
+    state.hold = "pump_off"
+
+    def refuse(device_id: str, fields: dict[str, str]) -> None:
+        client.writes.append(fields)
+        response = requests.Response()
+        response.status_code = 400
+        raise requests.HTTPError(response=response)
+
+    client.update_device = refuse
+    with pytest.raises(HomeAssistantError, match="nothing changed"):
+        await _switch(hass, QUICK_CLEAN, False)
+    assert client.writes
+    assert state.hold == "pump_off"
+
+
 async def test_stop_outside_its_window_enables_at_once(
     hass: HomeAssistant, client: FieldPump
 ) -> None:
@@ -369,7 +424,7 @@ async def test_pump_on_ends_the_hold(hass: HomeAssistant, client: FieldPump) -> 
     assert _commands(client) == ["6", "5"]
 
 
-async def test_a_disable_in_the_app_is_held_for_a_day(
+async def test_a_disable_in_the_app_is_held(
     hass: HomeAssistant, client: FieldPump
 ) -> None:
     entry = await setup_integration(hass, client)
@@ -381,6 +436,9 @@ async def test_a_disable_in_the_app_is_held_for_a_day(
     assert client.writes == []
     assert state.enable_at is not None
     assert state.enable_at - seen <= HOLD * 1000 + 2000
+    # The sensor was written before the poll saw the disable: shown by the next
+    await _poll(hass, entry)
+    assert hass.states.get(HELD_UNTIL).attributes["hold"] == "pump_off"
     # Enabled again in the app: nothing owed
     client.state.update({"ifs1": "10"})
     await _poll(hass, entry)
@@ -1483,6 +1541,7 @@ async def test_a_saved_hold_is_kept_across_a_restart(
                 "owes_after": client.clock_ms - 60_000,
                 "enable_at": due,
                 "held_since": client.clock_ms - 120_000,
+                "hold": "pump_off",
                 # From an earlier version: ignored
                 "speed_restore": {"3": [2850, [3000]]},
             }
@@ -1490,14 +1549,43 @@ async def test_a_saved_hold_is_kept_across_a_restart(
     }
     entry = await setup_integration(hass, client)
     state = _state(hass)
-    # Its own hold, not a new day-long one from seeing the pump disabled
+    # Its own hold, not a new one from seeing the pump disabled
     assert state.enable_at == due
+    assert hass.states.get(HELD_UNTIL).attributes["hold"] == "pump_off"
     await _poll(hass, entry)
     assert _commands(client) == []
     client.clock_ms = due
     await _poll(hass, entry)
     await _poll(hass, entry)
     assert _commands(client) == ["5"]
+
+
+@pytest.mark.parametrize("saved_hold", [None, "maintenance", 3])
+async def test_a_saved_hold_of_no_known_kind_reads_as_unknown(
+    hass: HomeAssistant,
+    client: FieldPump,
+    hass_storage: dict[str, Any],
+    saved_hold: Any,
+) -> None:
+    client.state.update({"ifs1": "4", "ifs2": "0", "ifs4": "0"})
+    item: dict[str, Any] = {
+        "owes_enable": True,
+        "owes_after": client.clock_ms - 60_000,
+        "enable_at": client.clock_ms + 600_000,
+        "held_since": client.clock_ms - 120_000,
+    }
+    if saved_hold is not None:
+        item["hold"] = saved_hold
+    hass_storage["pentair_cloud.pump_run"] = {
+        "version": 1,
+        "key": "pentair_cloud.pump_run",
+        "data": {INTELLICONNECT_ID: item},
+    }
+    await setup_integration(hass, client)
+    attrs = hass.states.get(HELD_UNTIL).attributes
+    # Still held, but not said to be a pump-off hold
+    assert attrs["held_since"] is not None
+    assert attrs["hold"] is None
 
 
 async def test_a_heater_off_is_remembered_across_a_restart(
