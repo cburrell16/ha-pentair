@@ -11,10 +11,14 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from pytest_homeassistant_custom_component.common import (
-    mock_restore_cache_with_extra_data,
-)
 import requests
+
+try:
+    from pytest_homeassistant.common import mock_restore_cache_with_extra_data
+except ImportError:
+    from pytest_homeassistant_custom_component.common import (
+        mock_restore_cache_with_extra_data,
+    )
 
 from custom_components.pentair_cloud import (
     button,

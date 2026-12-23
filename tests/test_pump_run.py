@@ -8,8 +8,12 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from pytest_homeassistant_custom_component.common import async_fire_time_changed
 import requests
+
+try:
+    from pytest_homeassistant.common import async_fire_time_changed
+except ImportError:
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
 from custom_components.pentair_cloud import pump_run_control, relay_control, switch
 from custom_components.pentair_cloud.pump_run import (
