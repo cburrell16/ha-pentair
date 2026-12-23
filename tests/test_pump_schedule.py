@@ -40,6 +40,7 @@ from custom_components.pentair_cloud.pump_run import (
 from custom_components.pentair_cloud.pump_run_control import (
     DATA_RUN,
     HOLD,
+    WINDOW_HOLD_MAX,
     RunState,
     _async_poll_action,
     _due,
@@ -272,6 +273,38 @@ async def test_stop_in_its_own_window_holds_until_the_windows_close(
     assert hass.states.get(HELD_UNTIL).state == "unknown"
 
 
+def test_the_hold_is_four_hours() -> None:
+    assert HOLD == 4 * 3600
+
+
+async def test_stop_in_a_window_longer_than_the_hold_holds_to_its_end(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # Program 3 is scheduled 07:30 to 16:40, longer than `HOLD` from 08:00:
+    # ending the hold at 12:00 would let the schedule start it again
+    client.state.update(schedule(("1", "1", "2", "1"), {3: (450, 1000)}))
+    entry = await setup_integration(hass, client)
+    await _switch(hass, QUICK_CLEAN, False)
+    clear = datetime(2027, 1, 15, 16, 41, tzinfo=UTC)
+    await _poll(hass, entry)
+    assert hass.states.get(HELD_UNTIL).state == clear.isoformat()
+    assert int(clear.timestamp() * 1000) > client.clock_ms + HOLD * 1000
+    client.clock_ms += HOLD * 1000 + 60_000
+    await _poll(hass, entry)
+    assert _commands(client) == ["6"]
+
+
+async def test_stop_in_windows_covering_the_day_is_held_at_most_a_day(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    client.state.update(schedule(("1", "1", "2", "2"), {3: (0, 720), 4: (720, 1440)}))
+    await setup_integration(hass, client)
+    stopped = client.clock_ms
+    await _switch(hass, QUICK_CLEAN, False)
+    # Set from the command's own clock, which moves a read or two on
+    assert abs(_state(hass).enable_at - (stopped + WINDOW_HOLD_MAX * 1000)) <= 5000
+
+
 async def test_stop_outside_its_window_enables_at_once(
     hass: HomeAssistant, client: FieldPump
 ) -> None:
@@ -291,7 +324,7 @@ async def test_start_refused_while_held_says_how_to_end_it(
         await _switch(hass, QUICK_CLEAN, True)
 
 
-async def test_pump_off_holds_for_a_day_and_off_again_restarts_it(
+async def test_pump_off_holds_and_off_again_restarts_it(
     hass: HomeAssistant, client: FieldPump
 ) -> None:
     entry = await setup_integration(hass, client)
@@ -313,7 +346,7 @@ async def test_pump_off_holds_for_a_day_and_off_again_restarts_it(
     assert _commands(client) == ["6"]
     # Set from the command's own clock, a read or two earlier
     assert 0 <= client.clock_ms + HOLD * 1000 - state.enable_at <= 5000
-    # Not due a day after the first off, due a day after the second
+    # Not due a hold after the first off, due a hold after the second
     client.clock_ms = began + HOLD * 1000 + 60_000
     await _poll(hass, entry)
     assert _commands(client) == ["6"]
@@ -2000,7 +2033,7 @@ async def test_a_poll_enable_is_checked_on_its_own_read(
     client.state.update({"ifs1": "4", "ifs2": "0", "ifs4": "0", "htd1": "0"})
     entry = await setup_integration(hass, client)
     await _poll(hass, entry)
-    assert _state(hass).owes_enable  # held for 24 h
+    assert _state(hass).owes_enable  # held for `HOLD`
     client.state["htd1"] = "1"
     original_read = client.get_device
     original_write = client.update_device

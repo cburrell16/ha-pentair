@@ -101,9 +101,15 @@ ENABLE_NOW: Final = "now"
 ENABLE_AFTER_SCHEDULE: Final = "schedule"
 ENABLE_AFTER_HOLD: Final = "hold"
 # How long the pump stays disabled when turned off, or disabled outside Home
-# Assistant, before Home Assistant enables it again. Turning it off again
-# starts the hold again.
-HOLD: Final = 24 * 3600
+# Assistant, before Home Assistant enables it again: long enough for a
+# maintenance job, short enough that a forgotten pump isn't off for a day.
+# Turning it off again starts the hold again.
+HOLD: Final = 4 * 3600
+# The longest a stop in a program's own schedule window is held, for windows
+# that cover the whole day. Not `HOLD`: a window can be longer than that
+# (six hours, say), and ending the hold inside it would let the schedule
+# start the pump again
+WINDOW_HOLD_MAX: Final = 24 * 3600
 # An enable Home Assistant sends itself that Pentair refused is tried again
 # this long after
 ENABLE_RETRY: Final = 5 * 60
@@ -1384,7 +1390,9 @@ def _enable_at(intent: str, fields: Any) -> int:
         clear := schedules_clear_at(fields, _utcnow())
     ):
         # Windows covering the whole day would hold it for good
-        return min(max(now, int(clear.timestamp() * 1000)), now + HOLD * 1000)
+        return min(
+            max(now, int(clear.timestamp() * 1000)), now + WINDOW_HOLD_MAX * 1000
+        )
     return now
 
 
