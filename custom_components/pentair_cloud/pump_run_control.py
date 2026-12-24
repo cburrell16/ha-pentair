@@ -312,9 +312,11 @@ def _async_save(hass: HomeAssistant) -> None:
     own recheck, for a gap this rare and this visible.
 
     A stop's start is saved instead, without waiting, as `stop_started`, so
-    such a hold can be flagged as interrupted at once. While any command
-    stop is unconfirmed, its device's owed fields are saved as they were
-    before it (`settled`): an enable for it is never on disk until then.
+    such a hold can usually be flagged as interrupted. Best effort: an exit
+    before that save is written leaves the hold unlabelled, as before.
+    While any command stop is unconfirmed, its device's owed fields are
+    saved as they were before it (`settled`): an enable for it is never on
+    disk until then.
     """
     _async_notify(hass)
     if (store := hass.data.get(DATA_STORE)) is None:
@@ -571,7 +573,9 @@ def _check_interrupted(state: RunState, device: dict, held: bool) -> None:
     Assistant may have stopped while that stop went out. Only a label: the
     hold and its enable are what they would be without it. Kept, for the
     next report, while this one settles nothing (the pump still turning, or
-    its enabled state unclear).
+    its enabled state unclear). A newer enabled report ends it, so a stop
+    that lands only after one leaves its hold unlabelled: the label is best
+    effort, and the hold is the same either way.
     """
     if state.stop_started is None:
         return
