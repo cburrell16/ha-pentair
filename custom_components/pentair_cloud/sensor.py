@@ -46,6 +46,7 @@ from .pump_run_control import (
     hold_interrupted,
     hold_kind,
     hold_until,
+    pending_stop,
     run_state_signal,
 )
 
@@ -288,6 +289,7 @@ class PentairPumpHoldSensorEntity(PentairEntity, SensorEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return when the hold began, and what it is for."""
         since = held_since(self.hass, self._device_id)
+        waiting = pending_stop(self.hass, self._device_id)
         return {
             "held_since": None
             if since is None
@@ -298,6 +300,15 @@ class PentairPumpHoldSensorEntity(PentairEntity, SensorEntity):
             # True: the hold followed a stop Home Assistant may have cut off
             # by stopping or restarting; held as turned off all the same
             "interrupted": hold_interrupted(self.hass, self._device_id),
+            # A stop asked for with the heater on, waiting for its cool-down:
+            # when it was asked for, and the earliest it is sent. Both None
+            # when none waits; the earliest also until the wait has a start.
+            "pending_stop_asked": None
+            if waiting is None
+            else convert_timestamp(waiting[0]).isoformat(),
+            "pending_stop_earliest": None
+            if waiting is None or waiting[1] is None
+            else convert_timestamp(waiting[1]).isoformat(),
         }
 
 

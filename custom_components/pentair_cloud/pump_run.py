@@ -65,6 +65,11 @@ BLOCKING_ALARMS: Final = frozenset({16384, 128, 16512, -1})
 START_BLOCKING_ALARM: Final = 8192
 # The pump's status while it primes, before a program shows
 PRIMING: Final = 17
+# Shown in place of the program while something overrides its speed. Seen
+# while the heater fired (2026-12-25): the pump ran at the heater's speed,
+# and the program showed again once that ended. No field says which
+# program is under it
+OVERRIDE: Final = 9
 
 # A program whose mode field reads this runs on a schedule: between its start
 # and stop times, in minutes after midnight UTC. The app shows a program's
@@ -230,6 +235,32 @@ def turning(fields: Any) -> bool:
     """Return whether the pump's speed is above 0."""
     rpm = _int(fields, "ifs4")
     return rpm is not None and rpm > 0
+
+
+def overridden(fields: Any) -> bool:
+    """Return whether the pump runs under an override (``ifs2`` reads ``9``).
+
+    Enabled and turning, with the override shown in place of its program.
+    """
+    return (
+        pump_enabled(fields) is True
+        and _int(fields, "ifs2") == OVERRIDE
+        and turning(fields)
+    )
+
+
+def shown_menu(fields: Any) -> int | None:
+    """Return the menu the pump shows (``ifs2``) as it is, or None if unreadable.
+
+    Unlike `running_program`, a program still shown while the pump is at
+    0 rpm (a pause within its run) reads as that program, not as none.
+    """
+    return _int(fields, "ifs2")
+
+
+def rpm_zero(fields: Any) -> bool:
+    """Return whether the pump's speed reads 0: readable, and not turning."""
+    return _int(fields, "ifs4") == 0
 
 
 def stop_blocker(fields: Any) -> str | None:

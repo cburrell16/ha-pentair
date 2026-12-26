@@ -8,14 +8,18 @@ from typing import Any
 
 from homeassistant.components.switch import SwitchEntity, SwitchEntityDescription
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import PentairConfigEntry
 from .entity import StaleRefreshEntity
-from .pump_run import RUN_PROGRAMS, RunProgram, is_running, nickname, pump_enabled
+from .pump_run import RUN_PROGRAMS, RunProgram, nickname, pump_enabled
 from .pump_run_control import (
     async_run_program,
     async_set_pump_enabled,
+    note_first_report,
+    program_on,
+    run_state_signal,
     settle_from_report,
 )
 from .relay import RELAY_1, Relay, is_on, report_blocker
@@ -74,7 +78,9 @@ async def async_setup_entry(
         # Skip a device that doesn't report the pump's status
         and all(key in data["fields"] for key in ("ifs1", "ifs2", "ifs4"))
     ]
-    for device_coordinator, _data in pumps:
+    for device_coordinator, data in pumps:
+        # The report already read, before the listener below hears of any
+        note_first_report(hass, data["deviceId"], data)
         # Every poll settles remembered pump commands and sends what is due,
         # on the coordinator rather than an entity, so this holds even with
         # every pump switch disabled
@@ -200,13 +206,31 @@ class PentairProgramSwitchEntity(StaleRefreshEntity, SwitchEntity):
 
     On runs the program. Off stops the pump and enables it again, so the
     pump's schedules keep running: at once, or for a program stopped during
-    its own schedule, once no schedule window is open. With the heater on,
-    off only turns the heater off, and leaves the pump running for its
-    cool-down: turn it off again once that ends. See the
+    its own schedule, once no schedule window is open. It stays on while
+    an override is shown in its place, as when the heater fires. With the heater on,
+    off turns the heater off and leaves the pump running for its
+    cool-down; the stop is sent by itself once that ends, and the switch
+    stays on until then. See the
     `pump_run` module for what is refused and when a command is confirmed.
     """
 
     entity_description: PentairProgramSwitchEntityDescription
+
+    async def async_added_to_hass(self) -> None:
+        """Write the state again whenever what is remembered changes.
+
+        Under an override the switch shows the program remembered, and a
+        command changes that (an unconfirmed start of another program hides
+        it) after its last refresh has written this entity.
+        """
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                run_state_signal(self.coordinator.device_id),
+                self.async_write_ha_state,
+            )
+        )
 
     @property
     def available(self) -> bool:
@@ -222,7 +246,12 @@ class PentairProgramSwitchEntity(StaleRefreshEntity, SwitchEntity):
     def is_on(self) -> bool | None:
         """Return true if the pump is running the program."""
         if isinstance(device := self.get_device(), dict):
-            return is_running(self.entity_description.program, device.get("fields"))
+            return program_on(
+                self.hass,
+                self.coordinator.device_id,
+                self.entity_description.program,
+                device.get("fields"),
+            )
         return None
 
     async def async_turn_on(self, **kwargs: Any) -> None:

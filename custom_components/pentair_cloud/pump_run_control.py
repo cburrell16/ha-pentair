@@ -18,9 +18,13 @@ What is remembered between commands:
   enable that failed, is put right without another command.
 * When a stop last turned the heater off, so a later stop waits for the
   cool-down to show.
+* A stop asked for with the heater on, which waits for the heater's
+  cool-down and is sent by a poll once it is over (`_pending_check`).
 
-The owed enable and the heater-off time are saved, and kept across a
-restart; the rest is lost then.
+The owed enable, the heater-off time and a waiting stop (what it is to do,
+when it was asked for and for which program) are saved, and kept across a
+restart; the rest is lost then, the watch a waiting stop keeps included,
+so its wait starts again.
 """
 
 from __future__ import annotations
@@ -57,11 +61,14 @@ from .pump_run import (
     heater_on,
     is_running,
     manual_program,
+    overridden,
     priming,
     pump_enabled,
+    rpm_zero,
     running_program,
     scheduled_run,
     schedules_clear_at,
+    shown_menu,
     shows,
     start_blocker,
     started,
@@ -119,14 +126,31 @@ WINDOW_HOLD_MAX: Final = 24 * 3600
 # An enable Home Assistant sends itself that Pentair refused is tried again
 # this long after
 ENABLE_RETRY: Final = 5 * 60
-# After Home Assistant turns the heater off for a stop, every stop is refused
-# until a report this much newer: the write may not have reached the heater,
+# After Home Assistant turns the heater off for a stop, a stop with the
+# heater reading off is refused until a report this much newer: the write may not have reached the heater,
 # and the cool-down count may not have started in the first reports
 HEATER_OFF_SETTLE: Final = 2 * 60
 # The wait ends this long after the heater-off by Home Assistant's clock in
 # any case, so a clock that jumps can't refuse stops for longer; the
 # cool-down count still refuses one while it runs
 HEATER_OFF_SETTLE_MAX: Final = 10 * 60
+# A stop asked for with the heater on waits at least this long after the
+# heater-off was confirmed, by Home Assistant's clock, before it is sent.
+# About the cool-down an IntelliConnect's heater was seen to run (2026-12-24)
+HEATER_COOL_MIN: Final = 5 * 60
+# Two trusted reports further apart than this, by Pentair's clock, leave a
+# time the heater was not watched: it may have run, so the wait starts again
+HEATER_WATCH_GAP: Final = 3 * 60
+# A waiting stop not sent this long after it was asked for is dropped, and
+# the pump left running, which is the safe side for the heater
+HEATER_STOP_GIVE_UP: Final = 30 * 60
+# After Home Assistant turns the heater off, how long a stop that is not
+# the one waiting for the cool-down is refused, and speed writes with it:
+# the time a heater-off that was not confirmed may still take to apply,
+# then the minimum wait. Counted from the confirmation when there was one
+HEATER_COOL_WINDOW: Final = int(VERIFY_TIMEOUT) + HEATER_COOL_MIN
+# Why a waiting stop is sent: the cool-down is over
+PENDING_COOLED: Final = "cooled"
 
 
 @dataclass
@@ -165,7 +189,12 @@ class RunState:
     starting: bool = False
     # An enable a poll sent that failed is tried again after this
     poll_after: int = 0
-    # When Home Assistant last wrote the heater off for a stop, in epoch ms
+    # The same for a stop that waited for the heater's cool-down, kept
+    # apart: a refused stop must not put off an enable the heater needs
+    stop_after: int = 0
+    # When Home Assistant last wrote the heater off for a stop, in epoch ms:
+    # set before the write, and moved to the confirmation when there is
+    # one. Cleared once a stop that waited out the cool-down is sent
     heater_off_at: int | None = None
     # The device's last report then, by Pentair's clock, and the first
     # report seen newer than it, the first made after the write: the wait
@@ -175,6 +204,63 @@ class RunState:
     heater_off_seen: int | None = None
     # The heater's mode, as written to turn it off for a stop
     heater: FieldState = field(default_factory=FieldState)
+    # A stop asked for while the heater was on, waiting for its cool-down:
+    # the intent it is sent with (`ENABLE_NOW`, `ENABLE_AFTER_SCHEDULE` or
+    # `ENABLE_AFTER_HOLD`), or None. Saved, with the next two.
+    pending_stop: str | None = None
+    # When it was asked for, in epoch ms by Home Assistant's clock
+    pending_asked: int | None = None
+    # The program a program's stop was asked for: the stop is for its run
+    # only. None for a pump-off, which stops whatever runs. Saved
+    pending_program: int | None = None
+    # When the wait counts from, by Home Assistant's clock: the heater-off's
+    # confirmation, or the first report after a time the heater went unwatched
+    heater_cool_from: int | None = None
+    # The last trusted report seen while it waits, by Pentair's clock, and
+    # the cool-down count it read. Not saved: a restart is itself a gap
+    pending_report: int | None = None
+    pending_count: int | None = None
+    # The report the wait counts from, by Pentair's clock: the wait must
+    # pass on both clocks, so neither one jumping ahead shortens it
+    cool_report: int | None = None
+    # A report that was older than the one seen before it: it restarts the
+    # wait and decides nothing
+    # The newest report seen for the waiting stop, by Pentair's clock (saved
+    # with it): one older than this decides nothing
+    pending_newest: int | None = None
+    # What newer request the waiting stop is to be dropped for, at the next
+    # trusted read (`_watch_pending`). It is never sent meanwhile, and is
+    # saved with the stop
+    superseded_by: str | None = None
+    # When the watch a waiting stop kept of the heater last started again,
+    # in epoch ms (saved): the window in which
+    # other stops are refused counts from the later of this and
+    # `heater_off_at` (`_heater_cooling`)
+    cool_window_from: int | None = None
+    # When a trusted read last showed the heater on, in epoch ms, whoever
+    # turns it off after: the same window counts from it. Not saved (it
+    # moves with every report while the heater runs), so not known across
+    # a restart
+    heater_seen_on: int | None = None
+    # How many trusted reads have shown the heater on (a count, so no
+    # clock is compared), and the count when the waiting stop was queued:
+    # more than that, the heater was read on since, by whatever read
+    heater_on_reads: int = 0
+    # The program last read as running, kept while an override (menu 9, as
+    # when the heater fires) is shown in its place, so its switch still
+    # reads on and can stop it. None once the pump shows anything else, and
+    # after a restart until a program shows again. `program_report` is the
+    # report it was last noted from: an older one says nothing new, and
+    # what was known is dropped
+    last_program: int | None = None
+    program_report: int | None = None
+    # The command being sent and waited on, if any. A start may take effect
+    # before it is confirmed, so it counts like an unconfirmed one meanwhile
+    sending: str | None = None
+    pending_heater_mark: int = 0
+    # When a report newer than the last was last seen, by Home Assistant's
+    # clock: the same report read for too long is no watch either
+    pending_seen: int | None = None
     # When a stop began to be sent, by Home Assistant's clock, until its
     # command ends. Saved: found after a restart, it says Home Assistant may
     # have stopped while sending it. Only ever a label, read by nothing that
@@ -253,6 +339,10 @@ async def _async_load_states(hass: HomeAssistant) -> None:
         state.heater_off_at = (
             min(heater_off_at, _now_ms()) if heater_off_at is not None else None
         )
+        cool_window_from = _saved_int(item.get("cool_window_from"))
+        state.cool_window_from = (
+            min(cool_window_from, _now_ms()) if cool_window_from is not None else None
+        )
         state.heater_off_report = _saved_int(item.get("heater_off_report"))
         state.heater_off_seen = _saved_int(item.get("heater_off_seen"))
         stop_started = _saved_int(item.get("stop_started"))
@@ -261,6 +351,33 @@ async def _async_load_states(hass: HomeAssistant) -> None:
             min(stop_started, _now_ms()) if stop_started is not None else None
         )
         state.interrupted_hold = _saved_int(item.get("interrupted_hold"))
+        pending = item.get("pending_stop")
+        asked = _saved_int(item.get("pending_asked"))
+        ran = _saved_int(item.get("pending_program"))
+        if (
+            pending in (ENABLE_NOW, ENABLE_AFTER_SCHEDULE, ENABLE_AFTER_HOLD)
+            and asked is not None
+            # A program's stop is for the run it was asked for
+            and (pending == ENABLE_AFTER_HOLD or ran is not None)
+        ):
+            state.pending_stop = pending
+            state.pending_program = None if pending == ENABLE_AFTER_HOLD else ran
+            # One later than now was saved with a clock running ahead
+            state.pending_asked = min(asked, _now_ms())
+            # The time Home Assistant was not running is a gap in its watch
+            # of the heater: the wait starts again at the first report
+            state.heater_cool_from = None
+            state.pending_report = None
+            # The newest report seen before the restart: a cached report
+            # read first after it is told from a current one by it
+            state.pending_newest = _saved_int(item.get("pending_newest"))
+            superseded = item.get("pending_superseded_by")
+            state.superseded_by = (
+                superseded if isinstance(superseded, str) and superseded else None
+            )
+            state.pending_count = None
+            state.pending_seen = None
+            state.cool_report = None
 
 
 def _saved_int(value: Any) -> int | None:
@@ -344,6 +461,15 @@ def _async_save(hass: HomeAssistant) -> None:
                 "heater_off_at": state.heater_off_at,
                 "heater_off_report": state.heater_off_report,
                 "heater_off_seen": state.heater_off_seen,
+                "cool_window_from": state.cool_window_from,
+                "pending_stop": state.pending_stop,
+                # A newer request it is to be dropped for at the next
+                # trusted read: kept with it, so that read is still
+                # watched first after a restart
+                "pending_superseded_by": state.superseded_by,
+                "pending_asked": state.pending_asked,
+                "pending_program": state.pending_program,
+                "pending_newest": state.pending_newest,
             }
         return saved
 
@@ -398,6 +524,12 @@ def _settle(state: RunState, device: dict) -> None:
             )
             state.forget()
     _clear_owed(state, device)
+    # Noted again now that what this report settles is settled: a start it
+    # takes as dropped no longer hides the program it shows
+    _note_program(state, device)
+    # Every trusted read a command or a poll makes is part of the watch a
+    # waiting stop keeps of the heater, whatever the command then does
+    _watch_pending(state, device)
 
 
 def _clear_owed(state: RunState, device: dict) -> None:
@@ -411,6 +543,124 @@ def _clear_owed(state: RunState, device: dict) -> None:
         state.owes_enable = False
         state.enable_at = None
         state.held_since = None
+
+
+def _note_heater_on(state: RunState, device: dict) -> None:
+    """Note a trusted read that shows the heater on.
+
+    Whether or not a stop waits: a stop made within the window after the
+    heater was last seen on is refused (`_heater_cooling`), since the count
+    can read 0 for minutes before a cool-down shows. A report older than
+    the newest a waiting stop has seen is a cached one, from before what
+    was last seen, and shows nothing new.
+    """
+    if not heater_on(device["fields"]):
+        return
+    report = last_report(device)
+    if (
+        report is not None
+        and state.pending_newest is not None
+        and report < state.pending_newest
+    ):
+        return
+    state.heater_seen_on = _now_ms()
+    state.heater_on_reads += 1
+
+
+def _note_program(state: RunState, device: dict) -> None:
+    """Note the program a trusted report shows running, for `_runs`.
+
+    Kept while an override is shown in its place, dropped when the pump
+    shows anything else. A report older than the last one noted is a cached
+    one: which program is under an override can't be told from it, so what
+    was known is dropped, and the switches read as the report shows.
+    """
+    fields = device["fields"]
+    report = last_report(device)
+    if (
+        report is not None
+        and state.program_report is not None
+        and report < state.program_report
+    ):
+        state.last_program = None
+        return
+    if report is not None:
+        state.program_report = report
+    if running := running_program(fields):
+        # Another program's start that no report has shown yet may still
+        # take effect, under an override too, where it would not be seen:
+        # then no program is taken to be the one running
+        state.last_program = None if _other_start(state, running) else running
+    elif not overridden(fields) or (
+        state.last_program is not None and _other_start(state, state.last_program)
+    ):
+        # Not an override, or another program's start may have taken
+        # effect under it: forgotten for good, not only while that start
+        # is unconfirmed
+        state.last_program = None
+
+
+def _other_start(state: RunState, number: int) -> bool:
+    """Return whether a start of another program is unconfirmed.
+
+    As elsewhere: it is forgotten once a report shows it, a later command
+    takes its place, or it is taken as dropped (`_settle`).
+    """
+    mine = (None, STOP, ENABLE, str(number))
+    return state.unconfirmed not in mine or state.sending not in mine
+
+
+def _runs(state: RunState | None, program: RunProgram, fields: Any) -> bool | None:
+    """Return whether the pump runs the program, shown or under an override.
+
+    None if it can't be read. Under an override the program is the one last
+    read as running before it, if that is known.
+    """
+    running = is_running(program, fields)
+    if running is None or running:
+        return running
+    return (
+        state is not None
+        and overridden(fields)
+        and state.last_program == program.number
+        and not _other_start(state, program.number)
+    )
+
+
+def program_on(
+    hass: HomeAssistant, device_id: str, program: RunProgram, fields: Any
+) -> bool | None:
+    """Return whether a program's switch reads on, or None if unreadable."""
+    return _runs(hass.data.get(DATA_RUN, {}).get(device_id), program, fields)
+
+
+def _note_heater(state: RunState, device: Any) -> bool:
+    """Note the heater read on in a report, and the program it shows,
+    returning whether the report can be trusted at all."""
+    if not isinstance(device, dict) or not isinstance(device.get("fields"), dict):
+        return False
+    if report_blocker(device, _now_ms()) is not None:
+        return False
+    _note_heater_on(state, device)
+    _note_program(state, device)
+    return True
+
+
+def note_first_report(hass: HomeAssistant, device_id: str, device: Any) -> None:
+    """Watch the report read at setup, as far as the heater goes.
+
+    That one is read before the listener for `settle_from_report` is added,
+    and a stop may be asked for before the next. A stop restored as waiting
+    is checked against it too: it may show its run over, which a later
+    report no longer would. Nothing is sent on it.
+    """
+    state = _state(hass, device_id)
+    if not _note_heater(state, device):
+        return
+    before = _saved_view(state)
+    _watch_pending(state, device)
+    if _saved_view(state) != before:
+        _async_save(hass)
 
 
 def settle_from_report(
@@ -427,14 +677,43 @@ def settle_from_report(
     checked again once it runs, as a command may have run while it waited.
 
     Skipped while a command runs, as its own reads decide, and for a report
-    that can't be trusted.
+    that can't be trusted. Only the heater is watched first, for every
+    trusted report, a waiting stop's watch of it included: this is called
+    for each read of the device, whatever made it (a command's reads for
+    its confirmation, a speed or relay write's), so none of them goes
+    unseen.
     """
     state = _state(hass, coordinator.device_id)
+    trusted = _note_heater(state, device)
     if state.lock.locked() or state.starting:
+        if trusted:
+            # Watched all the same, for a waiting stop: a break in its
+            # watch of the heater that only this report shows must not go
+            # unseen because a command was running. Nothing is sent here
+            before = _saved_view(state)
+            _watch_pending(state, device)
+            if _saved_view(state) != before:
+                _async_save(hass)
         return
-    if not isinstance(device, dict) or not isinstance(device.get("fields"), dict):
-        return
-    if report_blocker(device, _now_ms()) is not None:
+    if not trusted:
+        # A waiting stop is not sent on such a report, but is still given
+        # up at the half hour: reports that stay stale don't keep it
+        if (
+            state.pending_stop is not None
+            and state.pending_asked is not None
+            and _now_ms() >= state.pending_asked + HEATER_STOP_GIVE_UP * 1000
+        ):
+            _LOGGER.warning(
+                "The pump was not stopped after the heater's cool-down: %s "
+                "minutes after the stop was asked for, the device has no "
+                "report that can be trusted. The pump is left as it is; stop "
+                "it again if wanted",
+                HEATER_STOP_GIVE_UP // 60,
+            )
+            # The heater was not watched: no stop on the old window
+            state.cool_window_from = _now_ms()
+            _drop_pending(state)
+            _async_save(hass)
         return
     before = _saved_view(state)
     _note_heater_off_report(state, device)
@@ -442,7 +721,16 @@ def settle_from_report(
     held = state.owes_enable
     _watch_disable(state, device)
     _check_interrupted(state, device, held)
-    action = _due(state, device)
+    # Decided on every report, to keep its watch of the heater unbroken, but
+    # sent only once the wait after a poll's failed command is over
+    waited = _watch_pending(state, device) is not None
+    # Home Assistant's clock stepped back
+    state.stop_after = min(state.stop_after, _now_ms() + ENABLE_RETRY * 1000)
+    action = (
+        ("stop", "after the heater's cool-down")
+        if waited and _now_ms() >= state.stop_after
+        else _due(state, device)
+    )
     if _saved_view(state) != before:
         _async_save(hass)
     if action is None:
@@ -465,6 +753,283 @@ def _saved_view(state: RunState) -> tuple:
         state.heater_off_at,
         state.heater_off_report,
         state.heater_off_seen,
+        state.cool_window_from,
+        # Saved as it moves, so a restart has the newest: once a report at
+        # most, and only while a stop waits (half an hour at the longest)
+        state.pending_newest,
+        state.pending_stop,
+        state.superseded_by,
+        state.pending_asked,
+        state.pending_program,
+        # Not saved, but shown on the held-until sensor, so it is notified
+        state.heater_cool_from,
+    )
+
+
+def _drop_pending(state: RunState) -> None:
+    """Forget a stop waiting for the heater's cool-down."""
+    state.pending_stop = None
+    state.pending_asked = None
+    state.pending_program = None
+    state.heater_cool_from = None
+    state.pending_report = None
+    state.pending_count = None
+    state.pending_seen = None
+    state.cool_report = None
+    state.pending_newest = None
+    state.pending_heater_mark = state.heater_on_reads
+    state.superseded_by = None
+    state.stop_after = 0
+
+
+def _supersede_pending(state: RunState, by: str) -> None:
+    """Mark a waiting stop to be dropped: a newer request was made.
+
+    The newest request wins, even one refused once it has reached the
+    pump's own checks: the pump left running is the safe side for the
+    heater. A request refused before that (Set pump speed with no target
+    set) changes nothing.
+
+    It is dropped at the request's own first trusted read, or the next
+    poll's (`_watch_pending`), and not here: that read is watched first, so
+    a gap in the reports, or a count that rose, still starts the window in
+    which other stops are refused again before the request's own stop is
+    decided. It is not sent in between.
+    """
+    if state.pending_stop is not None:
+        state.superseded_by = by
+
+
+def _watch_pending(state: RunState, device: dict) -> str | None:
+    """Watch a trusted read for a waiting stop, then drop one superseded.
+
+    Returns what `_pending_check` does, or None for a stop dropped here.
+    """
+    _note_heater_on(state, device)
+    why = _pending_check(state, device)
+    if state.pending_stop is not None and state.superseded_by:
+        _LOGGER.info(
+            "The pump's stop after the heater's cool-down is dropped: %s was "
+            "asked for since",
+            state.superseded_by,
+        )
+        _drop_pending(state)
+        return None
+    return why
+
+
+def _run_ended(state: RunState, program: int | None, fields: Any) -> bool:
+    """Return whether a report shows the run a program's stop is for has ended.
+
+    The pump shows another menu: another program, or none. Not while it
+    primes, which is a pause, nor while that program's own start is still
+    unconfirmed and may yet arrive. A pump-off (`program` None) is for
+    whatever runs, so its run never ends this way.
+    """
+    if program is None or (menu := shown_menu(fields)) is None:
+        return False
+    # Only idle or another program says so: any other menu (priming, or one
+    # not known, such as the 9 seen while the heater fired) is not the end
+    return 0 <= menu <= 4 and menu != program and state.unconfirmed != str(program)
+
+
+def _pending_check(state: RunState, device: dict) -> str | None:
+    """Decide a stop waiting for the heater's cool-down, on a trusted report.
+
+    Returns why it is to be sent now (`PENDING_COOLED`), or None while it waits or once it is dropped. The report must be one
+    `report_blocker` passes.
+
+    It is sent once `HEATER_COOL_MIN` has passed since `heater_cool_from`
+    by Home Assistant's clock, and from `cool_report` to this report by
+    Pentair's, so a clock that jumps ahead doesn't shorten the wait,
+    the heater-off has settled (`_heater_settling`) and the report reads the
+    heater off and its cool-down count at 0. Nothing else counts as cooled:
+    not a count that can't be read, nor one that seems stuck. Reports come a
+    minute or more apart, so the wait only counts while the heater is
+    watched without a break: a gap between reports by Pentair's clock, no
+    newer report for as long by Home Assistant's (the same report read again
+    and again, whatever time it carries), an unreadable heater mode or a
+    count that rises (a heater cycle not seen) starts it again.
+
+    Dropped, with the pump left running, when the heater reads on again,
+    when the pump reads disabled (in the app: `_watch_disable` holds it),
+    and `HEATER_STOP_GIVE_UP` after it was asked for. When the pump stops
+    turning by itself while enabled (a timer or schedule ended), a pump-off
+    still waits out the cool-down, as a schedule may start it again. A
+    program's stop is dropped
+    once the program that ran when it was asked for no longer runs: the run
+    it was to end has ended, and another may have started.
+    """
+    if state.pending_stop is None:
+        return None
+    fields = device["fields"]
+    now = _now_ms()
+    count = cool_down_left(fields)
+    # Home Assistant's clock stepped back: taken as asked now
+    state.pending_asked = min(state.pending_asked or now, now)
+    gave_up = now >= state.pending_asked + HEATER_STOP_GIVE_UP * 1000
+
+    def give_up() -> None:
+        _LOGGER.warning(
+            "The pump was not stopped after the heater's cool-down: %s minutes "
+            "after the stop was asked for, the cool-down has not read over "
+            "(count: %s). The pump is left running; stop it again if wanted",
+            HEATER_STOP_GIVE_UP // 60,
+            "unreadable" if count is None else f"{count} s",
+        )
+        _drop_pending(state)
+
+    report = last_report(device)
+    # Older than the newest report seen for this stop: a cached read, or
+    # Pentair's clock put back. What it shows is from before what was last
+    # seen, so nothing is sent or dropped on it, however often it is read
+    # and whatever was read in between, and the wait starts again. The
+    # newest seen stays the mark and its count the one a later count is
+    # compared with. If Pentair's clock was put back, no report decides
+    # until it passes that mark again; the stop is given up at the half
+    # hour if it has not
+    if (
+        report is not None
+        and state.pending_newest is not None
+        and report < state.pending_newest
+    ):
+        state.heater_cool_from = now
+        state.cool_window_from = now
+        state.cool_report = state.pending_newest
+        if gave_up:
+            give_up()
+        return None
+    if report is not None:
+        state.pending_newest = report
+    # Home Assistant's clock stepped back
+    if state.pending_seen is not None:
+        state.pending_seen = min(state.pending_seen, now)
+    # Whether the watch of the heater was broken since the last report
+    # seen, so that the wait starts again. Decided before anything drops
+    # the stop below: the window in which other stops are refused
+    # (`_heater_cooling`) starts again with it, and must whether or not
+    # the stop goes on waiting
+    broken = (
+        heater_mode(fields) is None
+        or report is None
+        or state.heater_cool_from is None
+        or state.pending_report is None
+        # No newer report for too long by Home Assistant's clock: each
+        # clock is only compared with itself
+        or state.pending_seen is None
+        or now - state.pending_seen > HEATER_WATCH_GAP * 1000
+        # Reports were missed (one older than the last seen was dealt with
+        # above)
+        or report - state.pending_report > HEATER_WATCH_GAP * 1000
+        # A count that rises is a cool-down begun since: a heater cycle that
+        # no report showed
+        or (
+            count is not None
+            and state.pending_count is not None
+            and count > state.pending_count
+        )
+    )
+    if broken:
+        state.cool_window_from = now
+    if gave_up:
+        # After the break is noted, like every drop below
+        give_up()
+        return None
+    if heater_on(fields) or (
+        # Read on since the stop was queued, by a read that was not
+        # watched here: another command's, while this one stood aside
+        state.heater_on_reads != state.pending_heater_mark
+    ):
+        _LOGGER.warning(
+            "The heater is on again, so the pump's stop after its cool-down "
+            "is dropped and the pump left running"
+        )
+        _drop_pending(state)
+        return None
+    if (is_enabled := pump_enabled(fields)) is False:
+        _LOGGER.info(
+            "The pump was disabled elsewhere while its stop waited for the "
+            "heater's cool-down: nothing is left to stop"
+        )
+        _drop_pending(state)
+        return None
+    if _run_ended(state, state.pending_program, fields):
+        # Decided before anything else can put it off (a heater mode that
+        # can't be read, say): a stop kept past its run would end a later one
+        _LOGGER.info(
+            "The run the pump's stop was asked for has ended while it waited "
+            "for the heater's cool-down: nothing is left to stop"
+        )
+        _drop_pending(state)
+        return None
+    if broken:
+        state.heater_cool_from = now
+        state.cool_report = report
+    else:
+        # Home Assistant's clock stepped back
+        state.heater_cool_from = min(state.heater_cool_from, now)
+    if heater_mode(fields) is None:
+        # Not watched until a report reads it again: the wait starts at
+        # that one, however soon it follows
+        state.pending_report = None
+        state.pending_seen = None
+        state.cool_report = None
+        return None
+    if report is not None and report != state.pending_report:
+        state.pending_report = report
+        state.pending_seen = now
+    if count is not None:
+        state.pending_count = count
+    if report is None:
+        return None
+    if is_enabled is None or priming(fields):
+        # Priming is a pause, not the end of a run: what the pump goes on
+        # to run can't be told yet, and its flow comes back
+        return None
+    menu = shown_menu(fields)
+    if menu is None or not (rpm_zero(fields) or turning(fields)):
+        # What it runs, or whether it turns, can't be read
+        return None
+    if state.pending_program is not None and menu != state.pending_program:
+        # Its start is not confirmed and may still arrive: the stop waits
+        # for it, until the start is taken as dropped
+        return None
+    if rpm_zero(fields) and menu != 0:
+        # A program still shown at no speed is a pause within its run. An
+        # idle pump (a pump-off's run ended by itself) is no exception to
+        # the wait: a schedule may start it again, which the heater can use
+        return None
+    if (
+        now >= state.heater_cool_from + HEATER_COOL_MIN * 1000
+        # And as long by Pentair's clock, from report to report
+        and state.cool_report is not None
+        and report is not None
+        and report >= state.cool_report + HEATER_COOL_MIN * 1000
+        and not _heater_settling(state, device)
+        and count == 0
+    ):
+        return PENDING_COOLED
+    return None
+
+
+def pending_stop(hass: HomeAssistant, device_id: str) -> tuple[int, int | None] | None:
+    """Return a stop waiting for the heater's cool-down, or None.
+
+    When it was asked for, and the earliest it can be sent, in epoch ms by
+    Home Assistant's clock. It is sent later than that while the cool-down
+    count has not read 0. The earliest is None until the wait has a start:
+    after a restart, that is the first report.
+    """
+    state = hass.data.get(DATA_RUN, {}).get(device_id)
+    if state is None or state.pending_stop is None or state.pending_asked is None:
+        return None
+    if state.superseded_by:
+        # As good as dropped: only its last read is still to be watched
+        return None
+    start = state.heater_cool_from
+    return (
+        state.pending_asked,
+        None if start is None else start + HEATER_COOL_MIN * 1000,
     )
 
 
@@ -506,6 +1071,10 @@ def _heater_flow_blocker(state: RunState | None, device: dict) -> str | None:
     sent the pump no command, so there is no heater-off of its own to wait on.
     """
     fields = device["fields"]
+    if state is not None and report_blocker(device, _now_ms()) is None:
+        # A speed write's reads are part of the watch a waiting stop keeps:
+        # the heater read on here drops it, though this write is refused
+        _watch_pending(state, device)
     if heater_mode(fields) is None and HEATER in fields:
         return "whether the heater is on can't be read"
     if heater_on(fields):
@@ -517,6 +1086,11 @@ def _heater_flow_blocker(state: RunState | None, device: dict) -> str | None:
         # before the device has either
         return (
             "the heater was turned off moments ago and its cool-down may not show yet"
+        )
+    if state is not None and (state.pending_stop is not None or _heater_cooling(state)):
+        return (
+            "the heater was on a few minutes ago and its cool-down needs the "
+            "pump's flow"
         )
     return None
 
@@ -531,15 +1105,53 @@ def speed_write_blocker(
     """
 
     def blocker(device: dict) -> str | None:
-        return _heater_flow_blocker(hass.data.get(DATA_RUN, {}).get(device_id), device)
+        state = hass.data.get(DATA_RUN, {}).get(device_id)
+        before = _saved_view(state) if state is not None else None
+        reason = _heater_flow_blocker(state, device)
+        if state is not None and _saved_view(state) != before:
+            # This read dropped a waiting stop, or started its wait again
+            _async_save(hass)
+        return reason
 
     return blocker
+
+
+def _heater_cooling(state: RunState) -> int:
+    """Return the seconds left in which a heater that was on may still
+    need the pump, or 0.
+
+    `HEATER_COOL_WINDOW` by Home Assistant's clock from the latest of: the
+    heater-off Home Assistant made, a trusted read showing the heater on
+    (whoever turned it off after), and a waiting stop's watch of the heater
+    starting again. A stop waiting for the cool-down keeps a stricter watch
+    of its own (`_pending_check`); this covers a stop, or a speed write,
+    made with none waiting: one dropped by a newer request, say, or the
+    heater turned off in the app.
+    """
+    now = _now_ms()
+    # Home Assistant's clock stepped back: taken as written now
+    if state.heater_off_at is not None:
+        state.heater_off_at = min(state.heater_off_at, now)
+    if state.cool_window_from is not None:
+        state.cool_window_from = min(state.cool_window_from, now)
+    if state.heater_seen_on is not None:
+        state.heater_seen_on = min(state.heater_seen_on, now)
+    starts = [
+        at
+        for at in (state.heater_off_at, state.cool_window_from, state.heater_seen_on)
+        if at is not None
+    ]
+    if not starts:
+        return 0
+    left = max(starts) + HEATER_COOL_WINDOW * 1000 - now
+    return max(0, -(-left // 1000))
 
 
 def _heater_settling(state: RunState, device: dict) -> bool:
     """Return whether a heater-off Home Assistant wrote may not show yet.
 
-    Until `HEATER_OFF_SETTLE` has passed since the write by Home Assistant's
+    Until `HEATER_OFF_SETTLE` has passed since the write (`heater_off_at`:
+    its confirmation, when there was one) by Home Assistant's
     clock, and the device has reported for as long after its first report
     newer than the one before the write, by Pentair's clock. Each clock is
     only compared with itself, so neither one running ahead, nor a report
@@ -672,7 +1284,10 @@ async def _async_poll_action(
             f"{DOMAIN} pump {action[0]} from a poll",
         )
     except HomeAssistantError as err:
-        state.poll_after = _now_ms() + ENABLE_RETRY * 1000
+        if action[0] == "stop":
+            state.stop_after = _now_ms() + ENABLE_RETRY * 1000
+        else:
+            state.poll_after = _now_ms() + ENABLE_RETRY * 1000
         _LOGGER.warning("Pump %s from a poll: %s", action[0], err)
     finally:
         state.starting = False
@@ -684,15 +1299,51 @@ async def _async_poll_command(
     state: RunState,
     action: tuple,
 ) -> None:
-    """Send the enable a poll found due. The lock is held by the caller.
+    """Send what a poll found due: an enable, or a stop that waited for the
+    heater's cool-down. The lock is held by the caller.
 
     A command run while this waited for the lock (a pump-off renewing the
     hold, say), or a change in the app, may have made it no longer due, so
-    it is checked again on the enable's own fresh read, the last before the
+    it is checked again on the command's own fresh read, the last before the
     write.
     """
+    if action[0] == "stop":
+        await _async_pending_stop(
+            hass, coordinator, state, VERIFY_TIMEOUT, VERIFY_INTERVAL
+        )
+        return
     await _async_pump_on(
         hass, coordinator, state, VERIFY_TIMEOUT, VERIFY_INTERVAL, from_poll=True
+    )
+
+
+async def _async_pending_stop(
+    hass: HomeAssistant,
+    coordinator: PentairDeviceDataUpdateCoordinator,
+    state: RunState,
+    verify_timeout: float,
+    verify_interval: float,
+) -> None:
+    """Send a stop that waited for the heater's cool-down, if still due.
+
+    The lock is held by the caller. Decided again on this fresh read. A
+    refusal before the stop is written leaves it waiting, for a later poll.
+    """
+    prefix = "Unable to stop the pump after the heater's cool-down"
+    device = await _async_read_checked(coordinator, prefix)
+    _settle(state, device)
+    if (why := _watch_pending(state, device)) is None or state.pending_stop is None:
+        return
+    await _async_stop_checked(
+        hass,
+        coordinator,
+        state,
+        device,
+        state.pending_stop,
+        prefix,
+        verify_timeout,
+        verify_interval,
+        pending=why,
     )
 
 
@@ -764,6 +1415,8 @@ async def _async_pump_on(
     From a poll, only if the enable is still due on this read.
     """
     prefix = "Unable to enable the pump"
+    if not from_poll:
+        _supersede_pending(state, "Pump enabled on")
     device = await _async_read_checked(coordinator, prefix)
     _settle(state, device)
     fields = device["fields"]
@@ -879,6 +1532,7 @@ async def _async_resume(
 ) -> None:
     """Stop and enable the pump now. The lock is held by the caller."""
     prefix = "Unable to resume the schedule"
+    _supersede_pending(state, "Resume schedule")
     device = await _async_read_checked(coordinator, prefix)
     _settle(state, device)
     fields = device["fields"]
@@ -944,6 +1598,8 @@ async def _async_stop_checked(
     prefix: str,
     verify_timeout: float,
     verify_interval: float,
+    *,
+    pending: str | None = None,
 ) -> None:
     """Stop whatever the pump runs, after the checks a program's stop makes."""
     fields = device["fields"]
@@ -967,6 +1623,7 @@ async def _async_stop_checked(
         "The pump stopped, but",
         verify_timeout,
         verify_interval,
+        pending=pending,
     )
 
 
@@ -1023,6 +1680,7 @@ async def _async_set_manual(
     verify_interval: float,
 ) -> None:
     """Write the manual program's speed and start it. The lock is held."""
+    _supersede_pending(state, "Set pump speed")
 
     def blocker(device: dict) -> str | None:
         fields = device["fields"]
@@ -1319,11 +1977,14 @@ async def _async_send(
     unclear: str | None = None
     may_apply = True
     is_confirmed = False
+    state.sending = value
     try:
         try:
             unclear = await _async_write(hass, coordinator, {COMMAND: value})
         except _WriteNotApplied:
             may_apply = False
+            # It never reached the pump: nothing to count meanwhile
+            state.sending = None
             raise
 
         deadline = time.monotonic() + verify_timeout
@@ -1346,7 +2007,11 @@ async def _async_send(
                     # arrives late anyway still leaves its enable owed,
                     # unless this report already shows the pump enabled.
                     state.forget()
+                    state.sending = None
                     _clear_owed(state, device)
+                    # Noted again now nothing is unconfirmed: the report
+                    # that confirmed this shows the program that runs
+                    _note_program(state, device)
                     return device
             if time.monotonic() >= deadline:
                 break
@@ -1354,6 +2019,7 @@ async def _async_send(
         # However this ends without confirmation (timeout, reload, an error,
         # or cancellation as Home Assistant stops), a sent command may still
         # apply
+        state.sending = None
         if may_apply and not is_confirmed:
             state.unconfirmed = value
             state.unconfirmed_since = cutoff
@@ -1390,6 +2056,8 @@ async def _async_command(
     longer wanted, which refuses it like any blocker.
     """
     prefix = f"Unable to {'start' if want_on else 'stop'} pump program {program.number}"
+    if want_on:
+        _supersede_pending(state, f"a start of program {program.number}")
 
     if (device := await _async_read(coordinator)) is None:
         raise HomeAssistantError(f"{prefix}: its state can't be read, nothing sent")
@@ -1397,6 +2065,8 @@ async def _async_command(
         raise HomeAssistantError(f"{prefix}: {blocker}, nothing sent")
     _settle(state, device)
     fields = device["fields"]
+    # This read too: the program it shows, or the override over it
+    _note_program(state, device)
 
     if want_on:
         if blocker := start_blocker(fields) or (unless(device) if unless else None):
@@ -1414,6 +2084,9 @@ async def _async_command(
         # Another program's unconfirmed start may still arrive and replace
         # this one, so this start is sent again to be the latest
         other_start = state.unconfirmed not in (None, STOP, ENABLE, program.command)
+        # Only what the report shows: under an override the program
+        # remembered may be out of date (one started in the app), so the
+        # start is sent
         if is_running(program, fields) and not other_start:
             if state.unconfirmed == STOP:
                 # Sending the start again would not keep it from stopping
@@ -1447,7 +2120,7 @@ async def _async_command(
     if blocker := enable_blocker(fields):
         raise HomeAssistantError(f"{prefix}: {blocker}, nothing sent")
     if (
-        not is_running(program, fields)
+        not _runs(state, program, fields)
         and state.owes_enable
         and pump_enabled(fields) is False
         and state.unconfirmed in (None, ENABLE)
@@ -1472,7 +2145,7 @@ async def _async_command(
             verify_interval,
         )
         return
-    if state.unconfirmed == STOP and not is_running(program, fields):
+    if state.unconfirmed == STOP and not _runs(state, program, fields):
         raise HomeAssistantError(
             f"{prefix}: an earlier stop is not confirmed and may still disable "
             "the pump; try again once a device report shows it, or after 15 "
@@ -1485,7 +2158,10 @@ async def _async_command(
             f"{prefix}: the pump is priming, so the program it is starting "
             "can't be told yet; try again in a minute, nothing sent"
         )
-    if not is_running(program, fields):
+    # Paused within its run (still shown, at no speed) while a stop waits for
+    # the heater's cool-down: this stop takes the waiting one's place
+    paused = state.pending_stop is not None and shown_menu(fields) == program.number
+    if not _runs(state, program, fields) and not paused:
         if state.unconfirmed != program.command:
             return
         if pump_enabled(fields) is False:
@@ -1519,6 +2195,7 @@ async def _async_command(
         f"Pump program {program.number} stopped, but",
         verify_timeout,
         verify_interval,
+        program=program,
     )
 
 
@@ -1565,26 +2242,102 @@ async def _async_stop(
     stopped_text: str,
     verify_timeout: float,
     verify_interval: float,
+    *,
+    pending: str | None = None,
+    program: RunProgram | None = None,
 ) -> None:
     """Stop the pump, then enable it now or later as `intent` says.
 
+    `program` is the one a program's stop is for; None stops whatever runs.
+
     The heater must not run with the pump off, and its cool-down needs the
-    pump, so with the heater on this turns the heater off and leaves the pump
-    running, and while the cool-down runs it refuses. The pump running with
-    the heater off is fine: stopping it then is asked for again later.
+    pump. So with the heater on this turns the heater off, leaves the pump
+    running and returns with the stop waiting: a poll sends it once the
+    cool-down is over (`_pending_check`), and calls this with `pending` set
+    to why. With the heater already off and its cool-down still running,
+    and no stop waiting, it refuses.
     """
     fields = device["fields"]
-    if _heater_settling(state, device):
+    if pending is not None and heater_on(fields):
+        # Decided on this same read, so not reached; never a heater-off
+        # from a poll
+        return
+    if pending is None and state.pending_stop is not None:
+        # A stop already waits for the cool-down, and still does after this
+        # read (`_settle` watched it like a poll's, and would have dropped
+        # it with the heater on again): this one takes its place, and the
+        # wait goes on from where it was
+        state.pending_stop = intent
+        state.pending_program = None if program is None else program.number
+        _async_save(hass)
+        _LOGGER.info(
+            "The pump already waits for the heater's cool-down to end, and is "
+            "stopped then"
+        )
+        return
+    if not heater_on(fields) and _heater_settling(state, device):
         # Checked first: an echo of the write can read the heater off and
-        # the count 0 before the device has either
+        # the count 0 before the device has either. Not with the heater
+        # reading on: turning it off again is what is wanted then, whether
+        # the earlier heater-off never went out or was undone in the app
         raise ServiceValidationError(
             f"{prefix}: the heater was turned off moments ago and its cool-down "
             f"may not show yet; try again in {HEATER_OFF_SETTLE // 60} minutes, "
             "nothing sent"
         )
+    if pending is None and not heater_on(fields) and (wait := _heater_cooling(state)):
+        # No stop waits (a newer request dropped it, say), and the count
+        # may read 0 minutes before the cool-down shows
+        raise ServiceValidationError(
+            f"{prefix}: the heater was on a few minutes ago and the pump is "
+            "kept running for its cool-down; try again in "
+            f"{-(-wait // 60)} minutes, nothing sent"
+        )
     if heater_on(fields):
+        # No stop waits here: one that did was dropped on this read, the
+        # heater being on, or took this stop above
+        asked = _now_ms()
+        # The reports the write's own reads saw, by Pentair's clock
+        seen: list[tuple[int, int | None]] = []
+        ended: list[bool] = []
+
+        # The newest report seen so far, by Pentair's clock
+        newest_seen = [last_report(device)]
+
+        def note_run(device: dict) -> None:
+            # Only a report that can be trusted shows anything: an offline
+            # or stale read carries fields from some earlier time, and so
+            # does a cached one older than a report already seen
+            if report_blocker(device, _now_ms()) is not None:
+                return
+            delivered = last_report(device)
+            if delivered is None or (
+                newest_seen[0] is not None and delivered < newest_seen[0]
+            ):
+                return
+            newest_seen[0] = delivered
+            # Settled as a poll would, which the held lock keeps from
+            # running: a start that shows here is confirmed, so a later
+            # read without it shows its run over
+            _settle(state, device)
+            if _run_ended(
+                state, None if program is None else program.number, device["fields"]
+            ):
+                ended.append(True)
+
+        def blocker(device: dict) -> str | None:
+            # The write's own read before it is watched for the run's end too
+            note_run(device)
+            return _heater_off_blocker(hass, state, device)
+
+        def observed(device: dict) -> None:
+            _note_heater_off_report(state, device)
+            note_run(device)
+            if (delivered := last_report(device)) is not None:
+                seen.append((delivered, cool_down_left(device["fields"])))
+
         # Set before the write, which may apply even if it isn't confirmed
-        state.heater_off_at = _now_ms()
+        state.heater_off_at = asked
         state.heater_off_report = last_report(device)
         state.heater_off_seen = None
         # Saved, so a restart doesn't let a stop through before the
@@ -1598,19 +2351,54 @@ async def _async_stop(
                 key=HEATER,
                 value=0,
                 read=heater_mode,
-                blocker=lambda device: _heater_off_blocker(hass, state, device),
-                observed=lambda device: _note_heater_off_report(state, device),
+                blocker=blocker,
+                observed=observed,
                 prefix=f"{prefix}: turning the heater off failed",
                 name="pool heater off for a pump stop",
             ),
             verify_timeout=verify_timeout,
             verify_interval=verify_interval,
         )
-        raise HomeAssistantError(
-            f"{prefix}: the heater was on, so Home Assistant turned it off and "
-            "sent no stop, so the pump can run the heater's cool-down. Turn it "
-            "off again once the cool-down ends"
+        # Confirmed off. The wait counts from now, which is no earlier than
+        # the report that showed it off: heater_off_at, from before the
+        # write, can be minutes early
+        now = _now_ms()
+        # Counted from the confirmation too, for the settle check and for
+        # the window in which other stops are refused: the write and its
+        # reads can take longer than the time the window allows for them
+        state.heater_off_at = now
+        if ended:
+            # A read made while the heater was turned off showed the run
+            # over: a stop queued now would end a later run instead
+            _LOGGER.info(
+                "The heater was on, so Home Assistant turned it off. The run "
+                "the stop was asked for ended meanwhile: nothing is left to stop"
+            )
+            _async_save(hass)
+            return
+        state.pending_stop = intent
+        state.pending_asked = asked
+        state.pending_program = None if program is None else program.number
+        state.heater_cool_from = now
+        # The newest report the write read, and the count it carried: a
+        # higher count on the next report is a rise
+        newest = max(seen, key=lambda read: read[0], default=None)
+        state.pending_report = None if newest is None else newest[0]
+        # The mark from the start: a cached report read first, older than
+        # this one, decides nothing either
+        state.pending_newest = state.pending_report
+        state.pending_heater_mark = state.heater_on_reads
+        state.cool_report = state.pending_report
+        state.pending_count = None if newest is None else newest[1]
+        state.pending_seen = now
+        _async_save(hass)
+        _LOGGER.info(
+            "The heater was on, so Home Assistant turned it off and sent the "
+            "pump no stop yet. The pump keeps running for the heater's "
+            "cool-down, about %s minutes, and is stopped once it ends",
+            HEATER_COOL_MIN // 60,
         )
+        return
     if (left := cool_down_left(fields)) is not None and left > 0:
         raise ServiceValidationError(
             f"{prefix}: the heater is cooling down ({left} s left) and needs the "
@@ -1621,6 +2409,17 @@ async def _async_stop(
     # Saved now, without waiting, so a restart before this command ends can
     # flag the hold that follows as interrupted. It is made before the owed
     # fields are set, so it saves no enable for this stop. Only a label: nothing decides a command on it.
+    # The stop is written from here on, so one that waited is used up: a
+    # failure is reported, not sent again by a later poll
+    if pending is not None:
+        _drop_pending(state)
+        # The cool-down was watched to its end, so the heater-off needs
+        # nothing more: a later stop or speed write is not refused for it
+        state.heater_off_at = None
+        state.heater_off_report = None
+        state.heater_off_seen = None
+        state.cool_window_from = None
+        state.heater_seen_on = None
     state.stop_started = _now_ms()
     _async_save(hass)
     try:

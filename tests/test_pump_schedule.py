@@ -29,6 +29,7 @@ from custom_components.pentair_cloud import (
     relay_control,
     switch,
 )
+from custom_components.pentair_cloud.pump import PumpProgram
 from custom_components.pentair_cloud.pump_run import (
     RUN_PROGRAMS,
     cool_down_left,
@@ -39,7 +40,12 @@ from custom_components.pentair_cloud.pump_run import (
 )
 from custom_components.pentair_cloud.pump_run_control import (
     DATA_RUN,
+    ENABLE_AFTER_HOLD,
+    ENABLE_NOW,
+    HEATER_COOL_WINDOW,
+    HEATER_STOP_GIVE_UP,
     HOLD,
+    HOLD_PUMP_OFF,
     WINDOW_HOLD_MAX,
     RunState,
     _async_poll_action,
@@ -560,33 +566,6 @@ async def test_resume_ends_a_hold_and_idle_sends_nothing(
 # heater off is fine, so a stop with the heater on only turns the heater off.
 
 
-async def test_a_stop_with_the_heater_on_turns_it_off_and_leaves_the_pump(
-    hass: HomeAssistant, client: FieldPump
-) -> None:
-    client.state.update({"htd1": "1", "htd14": "0"})
-    await setup_integration(hass, client)
-    with pytest.raises(HomeAssistantError, match="turned it off and sent no stop"):
-        await _switch(hass, QUICK_CLEAN, False)
-    assert _other_writes(client) == [{"htd1": "0"}]
-    assert _commands(client) == []
-    assert not _state(hass).owes_enable
-
-
-async def test_pump_off_with_the_heater_on_turns_it_off_and_holds_nothing(
-    hass: HomeAssistant, client: FieldPump
-) -> None:
-    client.state.update({"htd1": "1", "htd14": "0"})
-    entry = await setup_integration(hass, client)
-    with pytest.raises(HomeAssistantError, match="turned it off"):
-        await _switch(hass, PUMP_ENABLED, False)
-    # No stop waits for a poll to send
-    for _ in range(3):
-        client.clock_ms += 10 * 60_000
-        await _poll(hass, entry)
-    assert _commands(client) == []
-    assert _state(hass).held_since is None
-
-
 async def test_a_stop_during_the_cool_down_is_refused(
     hass: HomeAssistant, client: FieldPump
 ) -> None:
@@ -597,43 +576,6 @@ async def test_a_stop_during_the_cool_down_is_refused(
     with pytest.raises(ServiceValidationError, match="cooling down"):
         await _switch(hass, PUMP_ENABLED, False)
     assert client.writes == []
-
-
-async def test_a_stop_after_the_cool_down_goes_through(
-    hass: HomeAssistant, client: FieldPump
-) -> None:
-    client.state.update({"htd1": "1", "htd14": "0"})
-    entry = await setup_integration(hass, client)
-    with pytest.raises(HomeAssistantError, match="turned it off"):
-        await _switch(hass, QUICK_CLEAN, False)
-    client.state["htd14"] = "300"
-    client.clock_ms += 3 * 60_000
-    await _poll(hass, entry)
-    with pytest.raises(ServiceValidationError, match="cooling down"):
-        await _switch(hass, QUICK_CLEAN, False)
-    client.state["htd14"] = "0"
-    client.clock_ms += 3 * 60_000
-    await _poll(hass, entry)
-    await _switch(hass, QUICK_CLEAN, False)
-    assert _commands(client) == ["6", "5"]
-
-
-async def test_a_stop_right_after_a_heater_off_is_refused(
-    hass: HomeAssistant, client: FieldPump
-) -> None:
-    # Confirmed off, but the count has not started in the first reports
-    client.state.update({"htd1": "1", "htd14": "0"})
-    entry = await setup_integration(hass, client)
-    with pytest.raises(HomeAssistantError, match="turned it off"):
-        await _switch(hass, QUICK_CLEAN, False)
-    assert client.state["htd1"] == "0"
-    with pytest.raises(ServiceValidationError, match="moments ago"):
-        await _switch(hass, QUICK_CLEAN, False)
-    assert _commands(client) == []
-    client.clock_ms += 3 * 60_000
-    await _poll(hass, entry)
-    await _switch(hass, QUICK_CLEAN, False)
-    assert _commands(client) == ["6", "5"]
 
 
 async def test_a_stop_after_an_unconfirmed_heater_off_is_refused(
@@ -1958,25 +1900,6 @@ async def test_a_failed_load_of_the_saved_state_is_tried_again(
 # Twelfth review round
 
 
-async def test_a_stop_right_after_a_heater_off_waits_on_a_clock_running_ahead(
-    hass: HomeAssistant, client: FieldPump
-) -> None:
-    client.report_age_ms = -180_000  # Pentair's report clock 3 minutes ahead
-    client.state.update({"htd1": "1", "htd14": "0"})
-    entry = await setup_integration(hass, client)
-    with pytest.raises(HomeAssistantError, match="turned it off"):
-        await _switch(hass, QUICK_CLEAN, False)
-    client.clock_ms += 10_000
-    await _poll(hass, entry)
-    with pytest.raises(ServiceValidationError, match="moments ago"):
-        await _switch(hass, QUICK_CLEAN, False)
-    assert _commands(client) == []
-    client.clock_ms += 3 * 60_000
-    await _poll(hass, entry)
-    await _switch(hass, QUICK_CLEAN, False)
-    assert _commands(client) == ["6", "5"]
-
-
 async def test_a_saved_heater_off_report_time_is_used_after_a_restart(
     hass: HomeAssistant, client: FieldPump, hass_storage: dict[str, Any]
 ) -> None:
@@ -2033,8 +1956,14 @@ async def test_a_lagging_last_report_does_not_shorten_the_heater_wait(
     with pytest.raises(ServiceValidationError, match="moments ago"):
         await _switch(hass, QUICK_CLEAN, False)
     assert _commands(client) == []
-    # Counted from the first report made after the write
+    # Counted from the first report made after the write. Settled then, but
+    # the pump is still kept for the heater's cool-down
     client.clock_ms += 2 * 60_000
+    await _poll(hass, entry)
+    with pytest.raises(ServiceValidationError, match="a few minutes ago"):
+        await _switch(hass, QUICK_CLEAN, False)
+    assert _commands(client) == []
+    client.clock_ms += 6 * 60_000
     await _poll(hass, entry)
     await _switch(hass, QUICK_CLEAN, False)
     assert _commands(client) == ["6", "5"]
@@ -2128,9 +2057,9 @@ async def test_a_saved_first_report_after_a_heater_off_is_used_after_a_restart(
         "key": "pentair_cloud.pump_run",
         "data": {
             INTELLICONNECT_ID: {
-                "heater_off_at": client.clock_ms - 300_000,
-                "heater_off_report": client.clock_ms - 300_000,
-                "heater_off_seen": client.clock_ms - 180_000,
+                "heater_off_at": client.clock_ms - 460_000,
+                "heater_off_report": client.clock_ms - 460_000,
+                "heater_off_seen": client.clock_ms - 340_000,
             }
         },
     }
@@ -2191,44 +2120,6 @@ async def test_a_poll_enable_is_checked_on_its_own_read(
     await _poll(hass, entry)
     # An enable for the heater is sent only on a last read that shows it on
     assert at_write in ([], ["1"])
-
-
-async def test_a_pentair_clock_corrected_back_does_not_hold_the_heater_wait(
-    hass: HomeAssistant, client: FieldPump
-) -> None:
-    client.report_age_ms = -86_400_000  # a day ahead
-    client.state.update({"htd1": "1", "htd14": "0"})
-    entry = await setup_integration(hass, client)
-    with pytest.raises(HomeAssistantError, match="turned it off"):
-        await _switch(hass, QUICK_CLEAN, False)
-    client.report_age_ms = 0  # corrected
-    client.clock_ms += 5 * 60_000
-    await _poll(hass, entry)
-    with pytest.raises(ServiceValidationError, match="moments ago"):
-        await _switch(hass, QUICK_CLEAN, False)
-    client.clock_ms += 6 * 60_000
-    await _poll(hass, entry)
-    await _switch(hass, QUICK_CLEAN, False)
-    assert _commands(client) == ["6", "5"]
-
-
-async def test_a_heater_off_time_ahead_of_a_stepped_back_clock_is_taken_as_now(
-    hass: HomeAssistant, client: FieldPump
-) -> None:
-    client.state.update({"htd1": "1", "htd14": "0"})
-    entry = await setup_integration(hass, client)
-    with pytest.raises(HomeAssistantError, match="turned it off"):
-        await _switch(hass, QUICK_CLEAN, False)
-    # Home Assistant's clock steps back an hour; the device's does not
-    with patch.object(pump_run_control, "_now_ms", lambda: client.clock_ms - 3_600_000):
-        client.clock_ms += 3 * 60_000
-        await _poll(hass, entry)
-        with pytest.raises(ServiceValidationError, match="moments ago"):
-            await _switch(hass, QUICK_CLEAN, False)
-        client.clock_ms += 11 * 60_000
-        await _poll(hass, entry)
-        await _switch(hass, QUICK_CLEAN, False)
-    assert _commands(client) == ["6", "5"]
 
 
 # A stop Home Assistant may have cut off: a saved stop start flags the hold
@@ -2517,3 +2408,2407 @@ async def test_a_confirmed_stops_enable_is_saved_while_it_is_sent(
         finally:
             release.set()
         await task
+
+
+# One press with the heater on: the heater is turned off, the stop waits for
+# its cool-down, and a poll sends it. See docs/design/heater_stop.md.
+
+MINUTE = 60_000
+
+
+async def _minutes(hass: HomeAssistant, entry: Any, client: FieldPump, n: int) -> None:
+    """Poll once a minute for `n` minutes, as the coordinator does."""
+    for _ in range(n):
+        client.clock_ms += MINUTE
+        await _poll(hass, entry)
+
+
+async def _poll_at(
+    hass: HomeAssistant, entry: Any, client: FieldPump, now_ms: int
+) -> None:
+    """Poll so the report is read, and decided on, at exactly `now_ms`."""
+    # The fake's clock moves on a second with each read
+    client.clock_ms = now_ms - 1000
+    await _poll(hass, entry)
+
+
+async def _walk(hass: HomeAssistant, entry: Any, client: FieldPump, to_ms: int) -> None:
+    """Poll about once a minute, the last poll deciding at exactly `to_ms`."""
+    while to_ms - client.clock_ms > MINUTE:
+        client.clock_ms += MINUTE - 1000
+        await _poll(hass, entry)
+    await _poll_at(hass, entry, client, to_ms)
+
+
+def _iso(ms: int) -> str:
+    return datetime.fromtimestamp(ms / 1000, UTC).isoformat()
+
+
+async def _heater_stop(
+    hass: HomeAssistant, client: FieldPump, entity: str = QUICK_CLEAN
+) -> Any:
+    client.state.update({"htd1": "1", "htd14": "0"})
+    entry = await setup_integration(hass, client)
+    await _switch(hass, entity, False)
+    return entry
+
+
+async def test_one_stop_with_the_heater_on_turns_it_off_and_waits(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    before = client.clock_ms
+    entry = await _heater_stop(hass, client)
+    assert _other_writes(client) == [{"htd1": "0"}]
+    assert _commands(client) == []
+    state = _state(hass)
+    assert state.pending_stop == ENABLE_NOW
+    assert before < state.pending_asked <= state.heater_off_at
+    assert state.heater_off_at == state.heater_cool_from
+    assert state.pending_asked < state.heater_cool_from <= client.clock_ms
+    assert state.pending_report == state.heater_cool_from
+    assert not state.owes_enable
+    attrs = hass.states.get(HELD_UNTIL).attributes
+    assert attrs["pending_stop_asked"] == _iso(state.pending_asked)
+    assert attrs["pending_stop_earliest"] == _iso(state.heater_cool_from + 5 * MINUTE)
+    # The program stays on until the pump stops
+    await _poll(hass, entry)
+    assert hass.states.get(QUICK_CLEAN).state == "on"
+
+
+async def test_the_waiting_stop_is_sent_after_five_minutes_at_count_zero(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await _heater_stop(hass, client)
+    due = _state(hass).heater_cool_from + 5 * MINUTE
+    await _walk(hass, entry, client, due - 1)
+    assert _commands(client) == []
+    await _poll_at(hass, entry, client, due)
+    assert _commands(client) == ["6", "5"]
+    state = _state(hass)
+    assert state.pending_stop is None
+    assert state.heater_cool_from is None
+    attrs = hass.states.get(HELD_UNTIL).attributes
+    assert attrs["pending_stop_asked"] is None
+    assert attrs["pending_stop_earliest"] is None
+    # Sent once
+    await _minutes(hass, entry, client, 3)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_a_pump_off_with_the_heater_on_waits_then_holds(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await _heater_stop(hass, client, PUMP_ENABLED)
+    assert _state(hass).pending_stop == ENABLE_AFTER_HOLD
+    assert _state(hass).held_since is None
+    await _minutes(hass, entry, client, 5)
+    assert _commands(client) == ["6"]
+    state = _state(hass)
+    assert state.hold == HOLD_PUMP_OFF
+    assert 0 <= client.clock_ms - (state.enable_at - HOLD * 1000) < 10_000
+
+
+async def test_a_stop_in_its_window_waits_then_holds_for_the_window(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # Program 3 is scheduled 07:30 to 09:00, program 1 from 08:30 to 10:00
+    client.state.update(schedule(("2", "1", "2", "1"), {1: (510, 600), 3: (450, 540)}))
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 5)
+    assert _commands(client) == ["6"]
+    # 10:00, when the window closes, and a minute
+    assert _state(hass).enable_at == at(10, 1).timestamp() * 1000
+
+
+async def test_the_waiting_stop_waits_out_a_count(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await _heater_stop(hass, client)
+    client.state["htd14"] = "240"
+    await _minutes(hass, entry, client, 3)
+    client.state["htd14"] = "60"
+    await _minutes(hass, entry, client, 4)
+    assert _commands(client) == []
+    client.state["htd14"] = "0"
+    await _minutes(hass, entry, client, 1)
+    assert _commands(client) == ["6", "5"]
+
+
+@pytest.mark.parametrize("count", ["120", "?"])
+async def test_a_count_stuck_or_unreadable_never_stops_and_is_given_up(
+    hass: HomeAssistant,
+    client: FieldPump,
+    caplog: pytest.LogCaptureFixture,
+    count: str,
+) -> None:
+    entry = await _heater_stop(hass, client)
+    client.state["htd14"] = count
+    gone = _state(hass).pending_asked + HEATER_STOP_GIVE_UP * 1000
+    await _walk(hass, entry, client, gone - 1)
+    assert _state(hass).pending_stop == ENABLE_NOW
+    assert "left running" not in caplog.text
+    await _poll_at(hass, entry, client, gone)
+    assert _state(hass).pending_stop is None
+    assert "The pump is left running" in caplog.text
+    assert ("count: unreadable" if count == "?" else "count: 120 s") in caplog.text
+    # Reading over afterwards sends nothing: the request is gone
+    client.state["htd14"] = "0"
+    await _minutes(hass, entry, client, 10)
+    assert _commands(client) == []
+
+
+async def test_a_count_that_rises_starts_the_wait_again(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # As seen on 2026-12-24: the count read 0, then 171 two minutes after the
+    # heater went off
+    entry = await _heater_stop(hass, client)
+    first = _state(hass).heater_cool_from
+    await _minutes(hass, entry, client, 2)
+    assert _state(hass).heater_cool_from == first
+    client.state["htd14"] = "171"
+    await _minutes(hass, entry, client, 1)
+    risen = _state(hass).heater_cool_from
+    assert risen == client.clock_ms
+    client.state["htd14"] = "0"
+    await _walk(hass, entry, client, risen + 5 * MINUTE - 1)
+    assert _commands(client) == []
+    await _poll_at(hass, entry, client, risen + 5 * MINUTE)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_a_count_that_falls_does_not_start_the_wait_again(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await _heater_stop(hass, client)
+    client.state["htd14"] = "260"
+    await _minutes(hass, entry, client, 1)
+    start = _state(hass).heater_cool_from
+    assert start == client.clock_ms
+    for count in ("200", "140", "80", "20"):
+        client.state["htd14"] = count
+        await _minutes(hass, entry, client, 1)
+    assert _state(hass).heater_cool_from == start
+    client.state["htd14"] = "0"
+    await _poll_at(hass, entry, client, start + 5 * MINUTE)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_a_gap_in_reports_starts_the_wait_again(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await _heater_stop(hass, client)
+    state = _state(hass)
+    first = state.heater_cool_from
+    # Exactly the gap allowed: still watched
+    await _poll_at(hass, entry, client, state.pending_report + 180_000)
+    assert state.heater_cool_from == first
+    # A second more than it: the heater may have run unseen
+    after = state.pending_report + 181_000
+    await _poll_at(hass, entry, client, after)
+    assert state.heater_cool_from == after
+    await _walk(hass, entry, client, after + 5 * MINUTE - 1)
+    assert _commands(client) == []
+    await _poll_at(hass, entry, client, after + 5 * MINUTE)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_stale_reports_send_nothing_and_start_the_wait_again(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 1)
+    # Pentair stops reporting: every poll reads the same old report
+    last = client.clock_ms
+    for _ in range(8):
+        client.clock_ms += MINUTE
+        client.report_age_ms = client.clock_ms - last
+        await _poll(hass, entry)
+    assert _commands(client) == []
+    client.report_age_ms = 0
+    await _minutes(hass, entry, client, 1)
+    assert _commands(client) == []
+    assert _state(hass).heater_cool_from == client.clock_ms
+    await _minutes(hass, entry, client, 5)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_an_unreadable_heater_mode_starts_the_wait_again(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 4)
+    client.state["htd1"] = "?"
+    await _minutes(hass, entry, client, 1)
+    # Shown as starting again at the first report that can't be read
+    assert _state(hass).heater_cool_from == client.clock_ms
+    await _minutes(hass, entry, client, 1)
+    assert _commands(client) == []
+    client.state["htd1"] = "0"
+    await _minutes(hass, entry, client, 1)
+    unread = _state(hass).heater_cool_from
+    assert unread == client.clock_ms
+    await _walk(hass, entry, client, unread + 5 * MINUTE - 1)
+    assert _commands(client) == []
+    await _poll_at(hass, entry, client, unread + 5 * MINUTE)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_the_heater_on_again_drops_the_waiting_stop(
+    hass: HomeAssistant, client: FieldPump, caplog: pytest.LogCaptureFixture
+) -> None:
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 2)
+    client.state["htd1"] = "1"
+    await _minutes(hass, entry, client, 1)
+    assert _state(hass).pending_stop is None
+    assert "The heater is on again" in caplog.text
+    client.state["htd1"] = "0"
+    await _minutes(hass, entry, client, 10)
+    assert client.writes == [{"htd1": "0"}]
+
+
+async def test_a_disable_in_the_app_drops_the_waiting_stop_and_is_held(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 2)
+    client.state.update({"ifs1": "4", "ifs2": "0", "ifs4": "0", "htd14": "150"})
+    await _minutes(hass, entry, client, 1)
+    state = _state(hass)
+    assert state.pending_stop is None
+    assert state.hold == HOLD_PUMP_OFF
+    assert state.enable_at == client.clock_ms + HOLD * 1000
+    await _minutes(hass, entry, client, 10)
+    assert _commands(client) == []
+
+
+async def test_a_disable_in_the_app_drops_a_waiting_pump_off_and_sends_nothing(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # Not taken as a run that ended: the pump is already disabled
+    entry = await _heater_stop(hass, client, PUMP_ENABLED)
+    await _minutes(hass, entry, client, 2)
+    client.state.update({"ifs1": "4", "ifs2": "0", "ifs4": "0"})
+    await _minutes(hass, entry, client, 1)
+    state = _state(hass)
+    assert state.pending_stop is None
+    assert state.hold == HOLD_PUMP_OFF
+    assert _commands(client) == []
+
+
+async def test_a_run_that_ends_drops_a_waiting_program_stop(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await _heater_stop(hass, client)
+    client.state.update({"ifs2": "0", "ifs4": "0", "htd14": "150"})
+    await _minutes(hass, entry, client, 1)
+    assert _state(hass).pending_stop is None
+    client.state["htd14"] = "0"
+    await _minutes(hass, entry, client, 10)
+    assert _commands(client) == []
+
+
+async def test_a_run_that_ends_still_waits_out_the_cool_down_for_a_pump_off(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # The pump reads idle, but a schedule may start it again, which the
+    # heater can use: the pump-off is no sooner than for a running pump
+    entry = await _heater_stop(hass, client, PUMP_ENABLED)
+    first = _state(hass).heater_cool_from
+    client.state.update({"ifs2": "0", "ifs4": "0", "htd14": "150"})
+    await _minutes(hass, entry, client, 2)
+    assert _commands(client) == []
+    client.state["htd14"] = "0"
+    await _walk(hass, entry, client, first + 5 * MINUTE - 1)
+    assert _commands(client) == []
+    await _minutes(hass, entry, client, 2)
+    assert _commands(client) == ["6"]
+    state = _state(hass)
+    assert state.pending_stop is None
+    assert state.hold == HOLD_PUMP_OFF
+    assert 0 <= client.clock_ms - (state.enable_at - HOLD * 1000) < 10_000
+
+
+async def test_an_unreadable_speed_is_not_a_run_that_ended(
+    hass: HomeAssistant, client: FieldPump, caplog: pytest.LogCaptureFixture
+) -> None:
+    entry = await _heater_stop(hass, client, PUMP_ENABLED)
+    client.state.update({"ifs4": "?", "htd14": "150"})
+    await _minutes(hass, entry, client, 2)
+    assert _commands(client) == []
+    assert _state(hass).pending_stop == ENABLE_AFTER_HOLD
+    # Not even tried
+    assert "from a poll" not in caplog.text
+
+
+async def test_a_new_heater_stop_drops_the_old_one_before_its_heater_off(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # The heater is on again and no poll has seen it. The new heater-off is
+    # not confirmed, but may apply: the old wait must not stand in for it
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 3)
+    client.state["htd1"] = "1"
+    client.delay = 10_000
+    with pytest.raises(HomeAssistantError, match="heater off failed"):
+        await _switch(hass, QUICK_CLEAN, False)
+    assert _state(hass).pending_stop is None
+    client.state["htd1"] = "0"
+    await _minutes(hass, entry, client, 12)
+    assert _commands(client) == []
+
+
+async def test_a_second_stop_takes_the_waiting_ones_place(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 1)
+    start = _state(hass).heater_cool_from
+    asked = _state(hass).pending_asked
+    await _switch(hass, PUMP_ENABLED, False)
+    assert client.writes == [{"htd1": "0"}]
+    state = _state(hass)
+    assert state.pending_stop == ENABLE_AFTER_HOLD
+    assert state.heater_cool_from == start
+    assert state.pending_asked == asked
+    await _minutes(hass, entry, client, 4)
+    assert _commands(client) == ["6"]
+    assert _state(hass).hold == HOLD_PUMP_OFF
+
+
+@pytest.mark.parametrize("what", ["start", "enable", "resume", "speed"])
+async def test_a_newer_request_drops_the_waiting_stop(
+    hass: HomeAssistant, client: FieldPump, what: str
+) -> None:
+    client.state.update(MANUAL_3)
+    entry = await _heater_stop(hass, client)
+    client.state["htd14"] = "30"
+    await _minutes(hass, entry, client, 7)
+    assert _state(hass).pending_stop == ENABLE_NOW
+    if what == "start":
+        await _switch(hass, QUICK_CLEAN, True)
+    elif what == "enable":
+        await _switch(hass, PUMP_ENABLED, True)
+    elif what == "resume":
+        # Refused while the count runs, and still the newest request
+        with pytest.raises(
+            ServiceValidationError, match="cooling down|a few minutes ago"
+        ):
+            await hass.services.async_call(
+                "button", "press", {ATTR_ENTITY_ID: RESUME}, blocking=True
+            )
+    else:
+        await _set_target(hass, 2000)
+        with pytest.raises(ServiceValidationError, match="cool-down needs"):
+            await _press_set(hass)
+    assert _state(hass).pending_stop is None
+    client.state["htd14"] = "0"
+    await _minutes(hass, entry, client, 10)
+    assert _commands(client) == []
+
+
+async def test_a_stop_from_a_poll_never_turns_the_heater_off(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # The heater comes on between the poll that found the stop due and the
+    # stop's own read
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 4)
+    client.clock_ms += MINUTE
+    client._effects.append((client.read_count + 2, {"htd1": "1"}))
+    await _poll(hass, entry)
+    assert client.writes == [{"htd1": "0"}]
+    assert _state(hass).pending_stop is None
+
+
+async def test_a_waiting_stop_whose_write_fails_is_not_sent_again(
+    hass: HomeAssistant, client: FieldPump, caplog: pytest.LogCaptureFixture
+) -> None:
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 4)
+    client.write_error = requests.ConnectionError("dropped")
+    await _minutes(hass, entry, client, 1)
+    assert "from a poll" in caplog.text
+    assert _state(hass).pending_stop is None
+    assert _commands(client) == ["6"]
+    client.write_error = None
+    await _minutes(hass, entry, client, 20)
+    assert _commands(client) == ["6"]
+    assert not _state(hass).owes_enable
+
+
+async def test_a_waiting_stop_refused_before_its_write_waits_on(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 4)
+    client.state["ecs1"] = "1"  # service mode: every command is refused
+    await _minutes(hass, entry, client, 1)
+    assert _commands(client) == []
+    assert _state(hass).pending_stop == ENABLE_NOW
+    client.state["ecs1"] = "0"
+    # Tried again once the wait after a failed poll command is over
+    await _minutes(hass, entry, client, 4)
+    assert _commands(client) == []
+    await _minutes(hass, entry, client, 2)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_the_wait_counts_from_the_heater_offs_confirmation(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # The write takes 90 s to show: the five minutes are not counted from
+    # the request, which would leave the heater 3.5 minutes of cooling
+    client.state.update({"htd1": "1", "htd14": "0"})
+    entry = await setup_integration(hass, client)
+    asked = client.clock_ms
+    client.delay = 3
+    read = client.get_device
+
+    def slow(device_id: str) -> dict[str, Any]:
+        if client.writes:
+            client.clock_ms += 30_000
+        return read(device_id)
+
+    with patch.object(client, "get_device", slow):
+        await _switch(hass, QUICK_CLEAN, False)
+    state = _state(hass)
+    assert asked < state.pending_asked < asked + 60_000
+    confirmed = state.heater_cool_from
+    # The window for other stops counts from the confirmation as well
+    assert state.heater_off_at == confirmed
+    assert confirmed >= state.pending_asked + 90_000
+    await _walk(hass, entry, client, confirmed + 5 * MINUTE - 1)
+    assert client.clock_ms > state.pending_asked + 5 * MINUTE
+    assert _commands(client) == []
+    await _poll_at(hass, entry, client, confirmed + 5 * MINUTE)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_an_unconfirmed_heater_off_leaves_no_stop_waiting(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    client.state.update({"htd1": "1", "htd14": "0"})
+    entry = await setup_integration(hass, client)
+    client.delay = 10_000
+    with pytest.raises(HomeAssistantError, match="heater off failed"):
+        await _switch(hass, QUICK_CLEAN, False)
+    assert _state(hass).pending_stop is None
+    client.state["htd1"] = "0"
+    await _minutes(hass, entry, client, 10)
+    assert _commands(client) == []
+
+
+async def test_a_waiting_stop_is_kept_across_a_restart_and_waits_again(
+    hass: HomeAssistant, client: FieldPump, hass_storage: dict[str, Any]
+) -> None:
+    client.state.update({"htd1": "0", "htd14": "0"})
+    _seed(
+        hass_storage,
+        pending_stop=ENABLE_AFTER_HOLD,
+        pending_asked=client.clock_ms - 4 * MINUTE,
+        heater_off_at=client.clock_ms - 4 * MINUTE,
+    )
+    entry = await setup_integration(hass, client)
+    state = _state(hass)
+    assert state.pending_stop == ENABLE_AFTER_HOLD
+    # The restart is a gap in the watch: five minutes from the first report,
+    # which is the one read at setup
+    first = state.heater_cool_from
+    assert first is not None
+    assert client.clock_ms - 5_000 <= first <= client.clock_ms
+    attrs = hass.states.get(HELD_UNTIL).attributes
+    assert attrs["pending_stop_asked"] == _iso(state.pending_asked)
+    assert attrs["pending_stop_earliest"] == _iso(first + 5 * MINUTE)
+    await _minutes(hass, entry, client, 1)
+    assert state.heater_cool_from == first
+    await _walk(hass, entry, client, first + 5 * MINUTE - 1)
+    assert _commands(client) == []
+    await _poll_at(hass, entry, client, first + 5 * MINUTE)
+    assert _commands(client) == ["6"]
+    assert _saved(hass_storage)["pending_stop"] is None
+
+
+async def test_a_waiting_stop_is_saved(
+    hass: HomeAssistant, client: FieldPump, hass_storage: dict[str, Any]
+) -> None:
+    await _heater_stop(hass, client)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    saved = _saved(hass_storage)
+    assert saved["pending_stop"] == ENABLE_NOW
+    assert saved["pending_program"] == 3
+    assert saved["pending_asked"] == _state(hass).pending_asked is not None
+
+
+async def test_a_waiting_stop_too_old_after_a_restart_is_dropped(
+    hass: HomeAssistant,
+    client: FieldPump,
+    hass_storage: dict[str, Any],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client.state.update({"htd1": "0", "htd14": "0"})
+    _seed(
+        hass_storage,
+        pending_stop=ENABLE_NOW,
+        pending_program=3,
+        pending_asked=client.clock_ms - HEATER_STOP_GIVE_UP * 1000,
+    )
+    entry = await setup_integration(hass, client)
+    await _minutes(hass, entry, client, 10)
+    assert _commands(client) == []
+    assert _state(hass).pending_stop is None
+    assert "The pump is left running" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"pending_stop": "later", "pending_asked": "now", "pending_program": 3},
+        {"pending_stop": ENABLE_NOW, "pending_program": 3},
+        # A program's stop that does not say which run it was for
+        {"pending_stop": ENABLE_NOW, "pending_asked": "now"},
+        {"pending_stop": ENABLE_NOW, "pending_asked": "now", "pending_program": "3"},
+        {"pending_stop": ENABLE_NOW, "pending_asked": "soon", "pending_program": 3},
+        {"pending_stop": None, "pending_asked": "now"},
+    ],
+)
+async def test_a_saved_waiting_stop_that_makes_no_sense_is_not_loaded(
+    hass: HomeAssistant,
+    client: FieldPump,
+    hass_storage: dict[str, Any],
+    item: dict[str, Any],
+) -> None:
+    # Asked a moment ago, with the heater off and program 3 running: one
+    # loaded by mistake would still be waiting after the report read at setup
+    if item.get("pending_asked") == "now":
+        item = {**item, "pending_asked": client.clock_ms - 1000}
+    client.state.update({"htd1": "0", "htd14": "0"})
+    _seed(hass_storage, **item)
+    await setup_integration(hass, client)
+    assert _state(hass).pending_stop is None
+
+
+async def test_a_waiting_stop_asked_in_the_future_is_taken_as_asked_now(
+    hass: HomeAssistant, client: FieldPump, hass_storage: dict[str, Any]
+) -> None:
+    client.state.update({"htd1": "0", "htd14": "?"})
+    _seed(
+        hass_storage,
+        pending_stop=ENABLE_NOW,
+        pending_program=3,
+        pending_asked=client.clock_ms + 86_400_000,
+    )
+    entry = await setup_integration(hass, client)
+    assert _state(hass).pending_asked == client.clock_ms
+    await _minutes(hass, entry, client, HEATER_STOP_GIVE_UP // 60)
+    assert _state(hass).pending_stop is None
+
+
+async def test_the_wait_holds_on_a_pentair_clock_running_ahead(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    client.report_age_ms = -180_000  # Pentair's report clock 3 minutes ahead
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 4)
+    assert _commands(client) == []
+    await _minutes(hass, entry, client, 1)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_a_pentair_clock_put_back_sends_no_stop(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    client.report_age_ms = -86_400_000  # a day ahead
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 2)
+    client.report_age_ms = 0  # corrected: reports now read older than the last
+    await _minutes(hass, entry, client, 1)
+    assert _state(hass).heater_cool_from == client.clock_ms
+    # Every report is older than the newest seen, so none decides: the wait
+    # starts again on each, and the stop is given up at the half hour
+    await _minutes(hass, entry, client, 20)
+    assert _state(hass).heater_cool_from == client.clock_ms
+    assert _state(hass).pending_stop == ENABLE_NOW
+    await _minutes(hass, entry, client, 9)
+    assert _state(hass).pending_stop is None
+    assert _commands(client) == []
+
+
+async def test_a_cached_report_decides_nothing_whatever_came_between(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # Pentair's clock runs three minutes ahead. After the newest report,
+    # two cached ones are read: 181 and then 120 seconds older, the second
+    # reading idle from before the run. Neither is newer than the newest
+    # seen, so the stop still waits, and goes out once reports are current
+    client.report_age_ms = -180_000
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 3)
+    newest = _state(hass).pending_newest
+    client.report_age_ms = 2_000
+    await _poll(hass, entry)
+    client.state.update({"ifs2": "0", "ifs4": "0"})
+    client.report_age_ms = -58_000
+    await _poll(hass, entry)
+    assert client.clock_ms + 58_000 < newest
+    assert _state(hass).pending_stop == ENABLE_NOW
+    assert _state(hass).pending_newest == newest
+    client.state.update({"ifs2": "3", "ifs4": "2850"})
+    client.report_age_ms = -180_000
+    await _minutes(hass, entry, client, 7)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_a_home_assistant_clock_stepped_back_does_not_strand_the_wait(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await _heater_stop(hass, client)
+    # Home Assistant's clock steps back an hour; the device's does not
+    back = lambda: client.clock_ms - 3_600_000
+    with (
+        patch.object(pump_run_control, "_now_ms", back),
+        patch.object(relay_control, "_now_ms", back),
+    ):
+        await _minutes(hass, entry, client, 1)
+        assert _state(hass).heater_cool_from == back()
+        assert _state(hass).pending_asked == back()
+        await _minutes(hass, entry, client, 12)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_pump_off_on_a_disabled_pump_with_the_heater_on_still_refuses(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    client.state.update(
+        {"htd1": "1", "htd14": "0", "ifs1": "4", "ifs2": "0", "ifs4": "0"}
+    )
+    await setup_integration(hass, client)
+    with pytest.raises(ServiceValidationError, match="turn the heater off first"):
+        await _switch(hass, PUMP_ENABLED, False)
+    assert client.writes == []
+    assert _state(hass).pending_stop is None
+
+
+async def test_the_same_report_read_again_and_again_is_no_watch(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # Pentair's clock is a day ahead, so its reports never read stale, and
+    # it stops reporting right after the heater-off: nothing shows the
+    # heater since, so nothing is stopped on it
+    client.report_age_ms = -86_400_000
+    entry = await _heater_stop(hass, client)
+    frozen = _state(hass).pending_report
+    for _ in range(14):
+        client.clock_ms += MINUTE
+        client.report_age_ms = client.clock_ms + 1000 - frozen
+        await _poll(hass, entry)
+        assert _state(hass).pending_report == frozen
+    assert _commands(client) == []
+    # The wait is shown as starting again all the while
+    assert _state(hass).heater_cool_from == client.clock_ms
+    # Reports come again: five minutes from the first
+    client.report_age_ms = -86_400_000
+    await _minutes(hass, entry, client, 1)
+    again = _state(hass).heater_cool_from
+    assert again == client.clock_ms
+    await _walk(hass, entry, client, again + 5 * MINUTE - 1)
+    assert _commands(client) == []
+    await _poll_at(hass, entry, client, again + 5 * MINUTE)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_the_same_report_read_for_the_gap_allowed_is_still_a_watch(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # Pentair's clock a day ahead, so the report read again never reads
+    # stale: only Home Assistant's clock can tell it is old
+    client.report_age_ms = -86_400_000
+    entry = await _heater_stop(hass, client)
+    state = _state(hass)
+    first, frozen, seen = (
+        state.heater_cool_from,
+        state.pending_report,
+        state.pending_seen,
+    )
+    client.clock_ms = seen + 180_000 - 1000
+    client.report_age_ms = client.clock_ms + 1000 - frozen
+    await _poll(hass, entry)
+    assert state.pending_report == frozen
+    assert state.heater_cool_from == first
+    client.clock_ms = seen + 182_000 - 1000
+    client.report_age_ms = client.clock_ms + 1000 - frozen
+    await _poll(hass, entry)
+    assert state.pending_report == frozen
+    assert state.heater_cool_from > first
+
+
+async def test_a_count_risen_on_a_second_stops_read_starts_the_wait_again(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 4)
+    client.clock_ms += 30_000
+    client.state["htd14"] = "20"
+    await _switch(hass, QUICK_CLEAN, False)
+    risen = _state(hass).heater_cool_from
+    assert client.clock_ms - 5000 < risen <= client.clock_ms
+    assert _state(hass).pending_count == 20
+    client.state["htd14"] = "0"
+    await _walk(hass, entry, client, risen + 5 * MINUTE - 1)
+    assert _commands(client) == []
+    await _poll_at(hass, entry, client, risen + 5 * MINUTE)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_a_second_stop_with_the_heater_on_again_turns_it_off_again(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 3)
+    first = _state(hass).heater_cool_from
+    client.state["htd1"] = "1"
+    await _switch(hass, PUMP_ENABLED, False)
+    assert _other_writes(client) == [{"htd1": "0"}, {"htd1": "0"}]
+    state = _state(hass)
+    assert state.pending_stop == ENABLE_AFTER_HOLD
+    assert state.heater_cool_from > first + 3 * MINUTE
+    assert _commands(client) == []
+
+
+async def test_a_count_first_seen_risen_on_the_first_poll_starts_the_wait_again(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # The heater-off was confirmed on a report reading 0
+    entry = await _heater_stop(hass, client)
+    assert _state(hass).pending_count == 0
+    client.state["htd14"] = "171"
+    await _minutes(hass, entry, client, 2)
+    risen = _state(hass).heater_cool_from
+    assert risen == client.clock_ms - MINUTE - 1000
+    client.state["htd14"] = "0"
+    await _walk(hass, entry, client, risen + 5 * MINUTE - 1)
+    assert _commands(client) == []
+    await _poll_at(hass, entry, client, risen + 5 * MINUTE)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_a_waiting_program_stop_is_kept_across_a_restart(
+    hass: HomeAssistant, client: FieldPump, hass_storage: dict[str, Any]
+) -> None:
+    client.state.update({"htd1": "0", "htd14": "0"})
+    _seed(
+        hass_storage,
+        pending_stop=ENABLE_NOW,
+        pending_program=3,
+        pending_asked=client.clock_ms - MINUTE,
+    )
+    entry = await setup_integration(hass, client)
+    assert _state(hass).pending_program == 3
+    await _minutes(hass, entry, client, 7)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_a_waiting_pump_off_loads_without_a_program(
+    hass: HomeAssistant, client: FieldPump, hass_storage: dict[str, Any]
+) -> None:
+    _seed(
+        hass_storage,
+        pending_stop=ENABLE_AFTER_HOLD,
+        pending_program=3,
+        pending_asked=client.clock_ms,
+    )
+    await setup_integration(hass, client)
+    assert _state(hass).pending_stop == ENABLE_AFTER_HOLD
+    assert _state(hass).pending_program is None
+
+
+async def test_another_program_running_drops_a_waiting_program_stop(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # Program 3 ends and program 1 starts between two polls: no report
+    # shows the pump at 0 rpm, and the stop was never for program 1
+    entry = await _heater_stop(hass, client)
+    assert _state(hass).pending_program == 3
+    await _minutes(hass, entry, client, 2)
+    client.state.update({"ifs2": "1", "ifs4": "1800"})
+    await _minutes(hass, entry, client, 1)
+    assert _state(hass).pending_stop is None
+    await _minutes(hass, entry, client, 10)
+    assert _commands(client) == []
+
+
+async def test_an_unreadable_running_program_keeps_a_program_stop_waiting(
+    hass: HomeAssistant, client: FieldPump, caplog: pytest.LogCaptureFixture
+) -> None:
+    entry = await _heater_stop(hass, client)
+    client.state["ifs2"] = "?"
+    await _minutes(hass, entry, client, 8)
+    assert _commands(client) == []
+    assert _state(hass).pending_stop == ENABLE_NOW
+    assert "from a poll" not in caplog.text
+    client.state["ifs2"] = "3"
+    await _minutes(hass, entry, client, 1)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_another_program_running_does_not_drop_a_waiting_pump_off(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await _heater_stop(hass, client, PUMP_ENABLED)
+    assert _state(hass).pending_program is None
+    await _minutes(hass, entry, client, 2)
+    client.state.update({"ifs2": "1", "ifs4": "1800"})
+    await _minutes(hass, entry, client, 4)
+    assert _commands(client) == ["6"]
+    assert _state(hass).hold == HOLD_PUMP_OFF
+
+
+async def test_a_second_stop_for_another_run_is_for_that_run(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await _heater_stop(hass, client, PUMP_ENABLED)
+    await _minutes(hass, entry, client, 1)
+    await _switch(hass, QUICK_CLEAN, False)
+    state = _state(hass)
+    assert (state.pending_stop, state.pending_program) == (ENABLE_NOW, 3)
+    await _switch(hass, PUMP_ENABLED, False)
+    assert (state.pending_stop, state.pending_program) == (ENABLE_AFTER_HOLD, None)
+    assert _commands(client) == []
+
+
+async def test_the_wait_starts_at_the_first_report_that_reads_the_heater_again(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # Unreadable at one report, then readable exactly the allowed gap later:
+    # the three minutes between were not watched
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 3)
+    client.state["htd1"] = "?"
+    await _minutes(hass, entry, client, 1)
+    unread = client.clock_ms
+    client.state["htd1"] = "0"
+    await _poll_at(hass, entry, client, unread + 180_000)
+    assert _state(hass).heater_cool_from == unread + 180_000
+    await _walk(hass, entry, client, unread + 180_000 + 5 * MINUTE - 1)
+    assert _commands(client) == []
+    await _poll_at(hass, entry, client, unread + 180_000 + 5 * MINUTE)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_a_stop_for_an_unconfirmed_start_waits_for_the_late_start(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # Program 3's start is not confirmed, and the pump still reads idle,
+    # with the heater on. Its stop must still be there when the start lands
+    client.state.update({"htd1": "1", "htd14": "0", "ifs2": "0", "ifs4": "0"})
+    client.ignore = {"3"}
+    entry = await setup_integration(hass, client)
+    with pytest.raises(HomeAssistantError, match="did not confirm"):
+        await _switch(hass, QUICK_CLEAN, True)
+    await _switch(hass, QUICK_CLEAN, False)
+    state = _state(hass)
+    assert (state.pending_stop, state.pending_program) == (ENABLE_NOW, 3)
+    await _minutes(hass, entry, client, 2)
+    assert state.pending_stop == ENABLE_NOW
+    # The start lands late
+    client.state.update({"ifs2": "3", "ifs4": "2850"})
+    await _minutes(hass, entry, client, 6)
+    assert _commands(client) == ["3", "6", "5"]
+
+
+async def test_a_stop_for_a_start_taken_as_dropped_is_dropped_too(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    client.state.update({"htd1": "1", "htd14": "0", "ifs2": "0", "ifs4": "0"})
+    client.ignore = {"3"}
+    entry = await setup_integration(hass, client)
+    with pytest.raises(HomeAssistantError, match="did not confirm"):
+        await _switch(hass, QUICK_CLEAN, True)
+    await _switch(hass, QUICK_CLEAN, False)
+    await _minutes(hass, entry, client, 14)
+    assert _state(hass).pending_stop == ENABLE_NOW
+    await _minutes(hass, entry, client, 3)
+    assert _state(hass).unconfirmed is None
+    assert _state(hass).pending_stop is None
+    assert _commands(client) == ["3"]
+
+
+async def test_a_priming_pause_is_not_a_run_that_ended(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # A speed write in the app makes the pump prime, at 0 rpm for a moment:
+    # its flow comes back, so the cool-down still needs waiting out
+    entry = await _heater_stop(hass, client, PUMP_ENABLED)
+    client.state.update({"ifs2": "17", "ifs4": "0", "htd14": "150"})
+    await _minutes(hass, entry, client, 2)
+    assert _commands(client) == []
+    assert _state(hass).pending_stop == ENABLE_AFTER_HOLD
+    client.state.update({"ifs2": "3", "ifs4": "2850", "htd14": "0"})
+    await _minutes(hass, entry, client, 4)
+    assert _commands(client) == ["6"]
+
+
+async def test_a_program_shown_at_no_speed_is_not_a_run_that_ended(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await _heater_stop(hass, client, PUMP_ENABLED)
+    client.state.update({"ifs4": "0", "htd14": "150"})
+    await _minutes(hass, entry, client, 2)
+    assert _commands(client) == []
+    assert _state(hass).pending_stop == ENABLE_AFTER_HOLD
+
+
+async def test_priming_does_not_drop_a_waiting_program_stop(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 3)
+    client.state.update({"ifs2": "17", "ifs4": "2500"})
+    await _minutes(hass, entry, client, 3)
+    assert _commands(client) == []
+    assert _state(hass).pending_stop == ENABLE_NOW
+    client.state.update({"ifs2": "3", "ifs4": "2850"})
+    await _minutes(hass, entry, client, 1)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_a_program_paused_at_no_speed_keeps_its_stop_waiting(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await _heater_stop(hass, client)
+    client.state["ifs4"] = "0"
+    await _minutes(hass, entry, client, 7)
+    assert _commands(client) == []
+    assert _state(hass).pending_stop == ENABLE_NOW
+    client.state["ifs4"] = "2850"
+    await _minutes(hass, entry, client, 1)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_a_refused_commands_read_is_part_of_the_watch(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # A second stop reads the heater's mode unreadable and is refused before
+    # it gets as far as the waiting one: the read still breaks the watch
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 4)
+    first = _state(hass).heater_cool_from
+    client.clock_ms += 30_000
+    client.state["htd1"] = "?"
+    with pytest.raises(HomeAssistantError, match="heater is on can't be read"):
+        await _switch(hass, QUICK_CLEAN, False)
+    client.state["htd1"] = "0"
+    await _minutes(hass, entry, client, 1)
+    again = _state(hass).heater_cool_from
+    assert again == client.clock_ms > first
+    assert _commands(client) == []
+    await _walk(hass, entry, client, again + 5 * MINUTE - 1)
+    assert _commands(client) == []
+    await _poll_at(hass, entry, client, again + 5 * MINUTE)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_a_paused_programs_stop_takes_a_waiting_pump_offs_place(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await _heater_stop(hass, client, PUMP_ENABLED)
+    await _minutes(hass, entry, client, 1)
+    client.state["ifs4"] = "0"
+    await _switch(hass, QUICK_CLEAN, False)
+    state = _state(hass)
+    assert (state.pending_stop, state.pending_program) == (ENABLE_NOW, 3)
+    assert _commands(client) == []
+    client.state["ifs4"] = "2850"
+    await _minutes(hass, entry, client, 6)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_a_program_off_at_no_speed_with_no_stop_waiting_sends_nothing(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # As before this change
+    client.state.update({"htd1": "0", "htd14": "0", "ifs4": "0"})
+    await setup_integration(hass, client)
+    await _switch(hass, QUICK_CLEAN, False)
+    assert client.writes == []
+
+
+async def test_a_home_assistant_clock_jumping_ahead_does_not_shorten_the_wait(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # Home Assistant's clock is put 100 s on; Pentair's reports keep
+    # their own time, and by it five minutes have not passed
+    entry = await _heater_stop(hass, client)
+    start = _state(hass).cool_report
+    await _minutes(hass, entry, client, 2)
+    ahead = lambda: client.clock_ms + 100_000
+    with (
+        patch.object(pump_run_control, "_now_ms", ahead),
+        patch.object(relay_control, "_now_ms", ahead),
+    ):
+        client.report_age_ms = 0
+        await _minutes(hass, entry, client, 1)
+        # Not a break in the watch: the wait still counts from the start
+        assert _state(hass).cool_report == start
+        await _walk_reports(hass, entry, client, start + 5 * MINUTE - 1000)
+        assert _commands(client) == []
+        await _minutes(hass, entry, client, 1)
+        assert _commands(client)[:1] == ["6"]
+
+
+async def _walk_reports(
+    hass: HomeAssistant, entry: Any, client: FieldPump, to_report_ms: int
+) -> None:
+    """Poll about once a minute, the last report carrying `to_report_ms`."""
+    while to_report_ms - client.clock_ms > MINUTE:
+        client.clock_ms += MINUTE - 1000
+        await _poll(hass, entry)
+    client.clock_ms = to_report_ms - 1000
+    await _poll(hass, entry)
+
+
+# The heater-off's read before its write, and a read after it
+@pytest.mark.parametrize("idle_at", [2, 3])
+async def test_a_run_that_ends_while_the_heater_is_turned_off_queues_no_stop(
+    hass: HomeAssistant, client: FieldPump, idle_at: int
+) -> None:
+    # One read during the heater-off shows the pump idle; by the time the
+    # heater reads off, the app has started program 3 again. That is a new
+    # run, which this stop was not asked for
+    client.state.update({"htd1": "1", "htd14": "0"})
+    entry = await setup_integration(hass, client)
+    client.delay = 3
+    client._effects.append((client.read_count + idle_at, {"ifs2": "0", "ifs4": "0"}))
+    client._effects.append(
+        (client.read_count + idle_at + 1, {"ifs2": "3", "ifs4": "2850"})
+    )
+    await _switch(hass, QUICK_CLEAN, False)
+    assert _other_writes(client) == [{"htd1": "0"}]
+    assert client.state["htd1"] == "0"
+    assert client.state["ifs2"] == "3"
+    assert _state(hass).pending_stop is None
+    await _minutes(hass, entry, client, 8)
+    assert _commands(client) == []
+
+
+async def test_another_program_seen_with_the_heater_unreadable_still_drops_the_stop(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 1)
+    client.state.update({"htd1": "?", "ifs2": "1", "ifs4": "1800"})
+    await _minutes(hass, entry, client, 1)
+    assert _state(hass).pending_stop is None
+    client.state.update({"htd1": "0", "ifs2": "3", "ifs4": "2850"})
+    await _minutes(hass, entry, client, 8)
+    assert _commands(client) == []
+
+
+async def test_an_untrusted_read_while_the_heater_is_turned_off_ends_no_run(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # One read during the heater-off is stale and shows the pump idle: that
+    # says nothing about the run, so the stop is still queued
+    client.state.update({"htd1": "1", "htd14": "0"})
+    entry = await setup_integration(hass, client)
+    client.delay = 3
+    client._effects.append((client.read_count + 3, {"ifs2": "0", "ifs4": "0"}))
+    client._effects.append((client.read_count + 4, {"ifs2": "3", "ifs4": "2850"}))
+    trusted = pump_run_control.report_blocker
+
+    def stale_when_idle(device: dict, now: int) -> str | None:
+        if device["fields"]["ifs2"]["value"] == "0":
+            return "it has not reported for a while"
+        return trusted(device, now)
+
+    with patch.object(pump_run_control, "report_blocker", stale_when_idle):
+        await _switch(hass, QUICK_CLEAN, False)
+    assert _state(hass).pending_stop == ENABLE_NOW
+    await _minutes(hass, entry, client, 6)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_a_late_start_that_runs_and_ends_during_the_heater_off_queues_no_stop(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # Program 3's start is unconfirmed. While the heater is turned off for
+    # its stop, the start lands and the run then ends: nothing is left
+    client.state.update({"htd1": "1", "htd14": "0", "ifs2": "0", "ifs4": "0"})
+    client.ignore = {"3"}
+    entry = await setup_integration(hass, client)
+    with pytest.raises(HomeAssistantError, match="did not confirm"):
+        await _switch(hass, QUICK_CLEAN, True)
+    assert _state(hass).unconfirmed == "3"
+    client.delay = 4
+    client._effects.append((client.read_count + 3, {"ifs2": "3", "ifs4": "2850"}))
+    client._effects.append((client.read_count + 5, {"ifs2": "0", "ifs4": "0"}))
+    await _switch(hass, QUICK_CLEAN, False)
+    assert client.state["htd1"] == "0"
+    assert _state(hass).unconfirmed is None
+    assert _state(hass).pending_stop is None
+    # A new run of program 3, started in the app, is not stopped
+    client.state.update({"ifs2": "3", "ifs4": "2850"})
+    await _minutes(hass, entry, client, 8)
+    assert _commands(client) == ["3"]
+
+
+async def test_pentairs_clock_jumping_ahead_does_not_shorten_the_wait(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # Pentair's reports jump 170 s ahead, less than the gap that breaks the
+    # watch: by them five minutes pass early, by Home Assistant's clock not
+    entry = await _heater_stop(hass, client)
+    first = _state(hass).heater_cool_from
+    await _minutes(hass, entry, client, 1)
+    client.report_age_ms = -110_000
+    await _minutes(hass, entry, client, 1)
+    assert _state(hass).heater_cool_from == first
+    await _walk(hass, entry, client, first + 5 * MINUTE - 1)
+    assert _commands(client) == []
+    await _poll_at(hass, entry, client, first + 5 * MINUTE)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_a_jump_in_pentairs_report_times_starts_the_wait_again(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # Home Assistant saw a report every minute, but their own times are
+    # four minutes apart: reports between may have been missed
+    entry = await _heater_stop(hass, client)
+    first = _state(hass).heater_cool_from
+    await _minutes(hass, entry, client, 1)
+    client.report_age_ms = -180_000
+    await _minutes(hass, entry, client, 1)
+    assert _state(hass).heater_cool_from == client.clock_ms > first
+
+
+async def test_a_pump_off_waits_out_priming_at_speed(
+    hass: HomeAssistant, client: FieldPump, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Cooled, but the pump primes: a stop would be refused, so none is tried
+    entry = await _heater_stop(hass, client, PUMP_ENABLED)
+    await _minutes(hass, entry, client, 4)
+    client.state.update({"ifs2": "17", "ifs4": "2500"})
+    await _minutes(hass, entry, client, 4)
+    assert _commands(client) == []
+    assert "from a poll" not in caplog.text
+    client.state.update({"ifs2": "3", "ifs4": "2850"})
+    await _minutes(hass, entry, client, 1)
+    assert _commands(client) == ["6"]
+
+
+@pytest.mark.parametrize("field", ["ifs2", "ifs4"])
+async def test_a_pump_off_waits_while_what_the_pump_does_cant_be_read(
+    hass: HomeAssistant,
+    client: FieldPump,
+    caplog: pytest.LogCaptureFixture,
+    field: str,
+) -> None:
+    entry = await _heater_stop(hass, client, PUMP_ENABLED)
+    was = client.state[field]
+    client.state[field] = "?"
+    await _minutes(hass, entry, client, 8)
+    assert _commands(client) == []
+    assert _state(hass).pending_stop == ENABLE_AFTER_HOLD
+    assert "from a poll" not in caplog.text
+    client.state[field] = was
+    await _minutes(hass, entry, client, 1)
+    assert _commands(client) == ["6"]
+
+
+async def test_another_commands_unconfirmed_start_does_not_keep_a_program_stop(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # Only the stop's own program's unconfirmed start keeps it waiting
+    entry = await _heater_stop(hass, client)
+    _state(hass).unconfirmed = "1"
+    _state(hass).unconfirmed_written = client.clock_ms
+    client.state.update({"ifs2": "0", "ifs4": "0"})
+    await _minutes(hass, entry, client, 1)
+    assert _state(hass).pending_stop is None
+
+
+async def test_a_refused_waiting_stop_does_not_put_off_an_enable_the_heater_needs(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # The waiting stop is refused in service mode. A minute later the app
+    # has the heater on and the pump disabled: its enable is sent at once,
+    # not after the wait that follows a failed poll command
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 4)
+    client.state["ecs1"] = "1"
+    await _minutes(hass, entry, client, 1)
+    assert _commands(client) == []
+    assert _state(hass).stop_after > client.clock_ms
+    assert _state(hass).poll_after <= client.clock_ms
+    client.state.update(
+        {"ecs1": "0", "htd1": "1", "ifs1": "4", "ifs2": "0", "ifs4": "0"}
+    )
+    await _minutes(hass, entry, client, 2)
+    assert _state(hass).pending_stop is None
+    assert _commands(client) == ["5"]
+
+
+async def test_a_report_older_than_one_seen_stops_nothing(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # A minute in, a read returns a cached report from before the run, new
+    # enough to be trusted: enabled, idle, heater off. The pump is running
+    # for the cool-down, so the idle shortcut must not send the pump-off
+    entry = await _heater_stop(hass, client, PUMP_ENABLED)
+    client.state["htd14"] = "150"
+    await _minutes(hass, entry, client, 1)
+    seen = _state(hass).pending_report
+    client.state.update({"ifs2": "0", "ifs4": "0", "htd14": "0"})
+    client.report_age_ms = 90_000
+    client.clock_ms += 10_000
+    await _poll(hass, entry)
+    assert _state(hass).pending_report == seen
+    assert _commands(client) == []
+    # Read again, it still decides nothing
+    client.clock_ms += 10_000
+    client.report_age_ms += 11_000
+    await _poll(hass, entry)
+    assert _commands(client) == []
+    assert _state(hass).pending_stop == ENABLE_AFTER_HOLD
+    # The newest report again: the wait starts over, and ends as usual
+    client.state.update({"ifs2": "3", "ifs4": "2850"})
+    client.report_age_ms = 0
+    await _minutes(hass, entry, client, 7)
+    assert _commands(client) == ["6"]
+
+
+@pytest.mark.parametrize("how", ["resume", "on_then_off", "start_then_off"])
+async def test_a_newer_request_cant_stop_the_pump_inside_the_cool_down(
+    hass: HomeAssistant, client: FieldPump, how: str
+) -> None:
+    # Three minutes after the heater-off the count reads 0 and the
+    # heater-off has settled. A newer request drops the waiting stop, and
+    # the stop it then makes itself must not go out on those two alone
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 3)
+    refusal = pytest.raises(ServiceValidationError, match="a few minutes ago")
+    if how == "resume":
+        with refusal:
+            await hass.services.async_call(
+                "button", "press", {ATTR_ENTITY_ID: RESUME}, blocking=True
+            )
+    elif how == "on_then_off":
+        await _switch(hass, PUMP_ENABLED, True)
+        with refusal:
+            await _switch(hass, PUMP_ENABLED, False)
+    else:
+        await _switch(hass, QUICK_CLEAN, True)
+        with refusal:
+            await _switch(hass, QUICK_CLEAN, False)
+    assert _state(hass).pending_stop is None
+    assert "6" not in _commands(client)
+    # Once the window is over, a stop is a stop again
+    await _minutes(hass, entry, client, 5)
+    await _switch(hass, QUICK_CLEAN, False)
+    assert _commands(client)[-2:] == ["6", "5"]
+
+
+async def test_a_program_speed_is_not_written_while_a_stop_waits(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # A speed write can pause the pump: not during the cool-down
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 3)
+    blocker = pump_run_control.speed_write_blocker(hass, INTELLICONNECT_ID)
+
+    def read() -> dict:
+        return entry.runtime_data.device_coordinators[0].data["data"]
+
+    assert "cool-down needs" in blocker(read())
+    # And once it is dropped, for the rest of the window
+    await _switch(hass, PUMP_ENABLED, True)
+    assert _state(hass).pending_stop is None
+    assert "cool-down needs" in blocker(read())
+    await _minutes(hass, entry, client, 5)
+    assert blocker(read()) is None
+
+
+async def test_a_program_speed_is_not_written_while_a_stop_waits_past_the_window(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # The count can't be read, so the stop waits on after the window
+    entry = await _heater_stop(hass, client)
+    client.state["htd14"] = "?"
+    await _minutes(hass, entry, client, 12)
+    assert _state(hass).pending_stop == ENABLE_NOW
+    blocker = pump_run_control.speed_write_blocker(hass, INTELLICONNECT_ID)
+    device = entry.runtime_data.device_coordinators[0].data["data"]
+    assert "cool-down needs" in blocker(device)
+
+
+async def test_an_older_report_with_the_heater_on_drops_nothing(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # A cached report from before the heater-off, new enough to trust
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 1)
+    client.state.update({"htd1": "1", "ifs2": "0", "ifs4": "0"})
+    client.report_age_ms = 90_000
+    client.clock_ms += 10_000
+    await _poll(hass, entry)
+    assert _state(hass).pending_stop == ENABLE_NOW
+    client.state.update({"htd1": "0", "ifs2": "3", "ifs4": "2850"})
+    client.report_age_ms = 0
+    await _minutes(hass, entry, client, 7)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_a_menu_not_known_keeps_a_program_stop_waiting(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # Menu 9 was seen while the heater fired (2026-12-24): not the end of
+    # the program's run, as far as is known
+    entry = await _heater_stop(hass, client)
+    client.state["ifs2"] = "9"
+    await _minutes(hass, entry, client, 8)
+    assert _commands(client) == []
+    assert _state(hass).pending_stop == ENABLE_NOW
+    client.state["ifs2"] = "3"
+    await _minutes(hass, entry, client, 1)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_an_idle_report_between_two_runs_sends_no_pump_off(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # One schedule ends and the next starts: the report between reads idle
+    # with the cool-down counting. The next run's flow is not taken away
+    entry = await _heater_stop(hass, client, PUMP_ENABLED)
+    client.state.update({"ifs2": "0", "ifs4": "0", "htd14": "150"})
+    await _minutes(hass, entry, client, 1)
+    assert _commands(client) == []
+    client.state.update({"ifs2": "1", "ifs4": "1800"})
+    await _minutes(hass, entry, client, 1)
+    assert _commands(client) == []
+    assert _state(hass).pending_stop == ENABLE_AFTER_HOLD
+
+
+async def test_a_waiting_stop_is_decided_again_on_the_commands_own_read(
+    hass: HomeAssistant, client: FieldPump, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The poll's report reads cooled; the read the stop makes itself, the
+    # last before the write, shows the count running: it waits on, quietly
+    entry = await _heater_stop(hass, client)
+    first = _state(hass).heater_cool_from
+    await _walk(hass, entry, client, first + 5 * MINUTE - 1)
+    assert _commands(client) == []
+    client._effects.append((client.read_count + 2, {"htd14": "100"}))
+    await _poll_at(hass, entry, client, first + 5 * MINUTE)
+    assert client.state["htd14"] == "100"
+    assert _commands(client) == []
+    assert _state(hass).pending_stop == ENABLE_NOW
+    assert "from a poll" not in caplog.text
+
+
+async def test_a_heater_off_that_never_went_out_can_be_tried_again_at_once(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # Pentair refuses the heater-off write: nothing changed, the heater is
+    # still on. The next press is not told it "was turned off moments ago"
+    client.state.update({"htd1": "1", "htd14": "0"})
+    entry = await setup_integration(hass, client)
+    original = client.update_device
+
+    def refuse(device_id: str, fields: dict[str, str]) -> Any:
+        response = requests.Response()
+        response.status_code = 400
+        raise requests.HTTPError(response=response)
+
+    client.update_device = refuse
+    with pytest.raises(HomeAssistantError):
+        await _switch(hass, QUICK_CLEAN, False)
+    assert client.state["htd1"] == "1"
+    assert _state(hass).pending_stop is None
+    client.update_device = original
+    client.clock_ms += 30_000
+    await _poll(hass, entry)
+    await _switch(hass, QUICK_CLEAN, False)
+    assert client.state["htd1"] == "0"
+    assert _state(hass).pending_stop == ENABLE_NOW
+    assert _commands(client) == []
+
+
+async def test_a_stop_is_not_refused_for_a_cool_down_already_waited_out(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # The waiting stop went out at five minutes. A program started and
+    # stopped a minute later is inside the window by the clock, but the
+    # cool-down it is for was watched to its end
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 6)
+    assert _commands(client) == ["6", "5"]
+    assert _state(hass).heater_off_at is None
+    assert _state(hass).cool_window_from is None
+    await _switch(hass, QUICK_CLEAN, True)
+    await _minutes(hass, entry, client, 1)
+    await _switch(hass, QUICK_CLEAN, False)
+    assert _commands(client) == ["6", "5", "3", "6", "5"]
+
+
+async def test_a_wait_that_started_again_is_kept_once_the_stop_is_dropped(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # Reports stop from minute 4 to minute 10, so the heater was not
+    # watched and the five minutes start again. Resume drops the waiting
+    # stop a moment later: its own stop must not go out on the window from
+    # the heater-off ten minutes ago, which is over
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 4)
+    client.clock_ms += 6 * MINUTE
+    await _poll(hass, entry)
+    again = _state(hass).heater_cool_from
+    assert again == client.clock_ms
+    assert _state(hass).pending_stop == ENABLE_NOW
+    with pytest.raises(ServiceValidationError, match="a few minutes ago"):
+        await hass.services.async_call(
+            "button", "press", {ATTR_ENTITY_ID: RESUME}, blocking=True
+        )
+    assert _state(hass).pending_stop is None
+    await _minutes(hass, entry, client, 4)
+    with pytest.raises(ServiceValidationError, match="a few minutes ago"):
+        await hass.services.async_call(
+            "button", "press", {ATTR_ENTITY_ID: RESUME}, blocking=True
+        )
+    assert _commands(client) == []
+
+
+async def test_a_cached_report_during_the_heater_off_does_not_end_the_run(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # One read while the heater is turned off returns a cached report from
+    # a minute before, reading idle; the reports after show program 3
+    # still running. The stop is queued all the same
+    client.state.update({"htd1": "1", "htd14": "0"})
+    entry = await setup_integration(hass, client)
+    client.delay = 4
+    read = client.get_device
+    calls = {"n": 0}
+
+    def cached(device_id: str) -> dict[str, Any]:
+        calls["n"] += 1
+        if calls["n"] != 3:
+            return read(device_id)
+        was = dict(client.state), client.report_age_ms
+        client.state.update({"ifs2": "0", "ifs4": "0"})
+        client.report_age_ms = 60_000
+        try:
+            return read(device_id)
+        finally:
+            client.report_age_ms = was[1]
+            client.state.update({"ifs2": was[0]["ifs2"], "ifs4": was[0]["ifs4"]})
+
+    with patch.object(client, "get_device", cached):
+        await _switch(hass, QUICK_CLEAN, False)
+    assert calls["n"] > 3
+    assert client.state["htd1"] == "0"
+    assert _state(hass).pending_stop == ENABLE_NOW
+    await _minutes(hass, entry, client, 7)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_a_break_found_by_the_newer_requests_own_read_starts_the_window_again(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # The count can't be read for eight minutes, so the stop waits on. Then
+    # Resume is pressed, and its own read is the first to show the count
+    # risen: a heater cycle nobody saw. The stop Resume makes is refused
+    # for a window from that read, though the one from the heater-off
+    # eight minutes ago is over
+    async def resume() -> None:
+        await hass.services.async_call(
+            "button", "press", {ATTR_ENTITY_ID: RESUME}, blocking=True
+        )
+
+    entry = await _heater_stop(hass, client)
+    client.state["htd14"] = "?"
+    await _minutes(hass, entry, client, 8)
+    assert _state(hass).pending_stop == ENABLE_NOW
+    client.state["htd14"] = "50"
+    with pytest.raises(ServiceValidationError, match="a few minutes ago"):
+        await resume()
+    assert _state(hass).pending_stop is None
+    assert _state(hass).cool_window_from == client.clock_ms
+    client.state["htd14"] = "0"
+    await _minutes(hass, entry, client, 4)
+    with pytest.raises(ServiceValidationError, match="a few minutes ago"):
+        await resume()
+    assert _commands(client) == []
+
+
+async def test_a_speed_writes_read_of_the_heater_on_drops_the_waiting_stop(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # At 4.5 minutes a program speed edit reads the heater on and is
+    # refused. Half a minute later a poll reads it off with the count at 0:
+    # the stop must not go out, the heater having been seen on since
+    entry = await _heater_stop(hass, client)
+    first = _state(hass).heater_cool_from
+    await _walk(hass, entry, client, first + 4 * MINUTE)
+    client.state["htd1"] = "1"
+    client.clock_ms += 30_000
+    blocker = pump_run_control.speed_write_blocker(hass, INTELLICONNECT_ID)
+    assert "heater is on" in blocker(client.get_device(INTELLICONNECT_ID)["data"])
+    assert _state(hass).pending_stop is None
+    client.state["htd1"] = "0"
+    await _minutes(hass, entry, client, 3)
+    assert _commands(client) == []
+
+
+async def test_a_superseded_stop_is_saved_as_superseded(
+    hass: HomeAssistant, client: FieldPump, hass_storage: dict[str, Any]
+) -> None:
+    await _heater_stop(hass, client)
+    state = _state(hass)
+    before = pump_run_control._saved_view(state)
+    pump_run_control._supersede_pending(state, "a test")
+    assert state.pending_stop is not None
+    assert pump_run_control._saved_view(state) != before
+    # Shown as gone at once, and never sent
+    assert pump_run_control.pending_stop(hass, INTELLICONNECT_ID) is None
+    pump_run_control._async_save(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    saved = _saved(hass_storage)
+    assert saved["pending_stop"] == ENABLE_NOW
+    assert saved["pending_superseded_by"] == "a test"
+
+
+async def test_a_superseded_stop_restored_is_dropped_only_after_its_read_is_watched(
+    hass: HomeAssistant, client: FieldPump, hass_storage: dict[str, Any]
+) -> None:
+    # Superseded before a restart, by a request whose read failed. The
+    # heater-off is long past. The first report after the restart is
+    # watched before the stop is dropped: the restart is a gap in the watch
+    # of the heater, so a stop asked for right after is refused
+    client.state.update({"htd1": "0", "htd14": "0"})
+    _seed(
+        hass_storage,
+        pending_stop=ENABLE_NOW,
+        pending_asked=client.clock_ms - 20 * MINUTE,
+        pending_program=3,
+        pending_superseded_by="Pump enabled on",
+        heater_off_at=client.clock_ms - 20 * MINUTE,
+    )
+    await setup_integration(hass, client)
+    assert _state(hass).pending_stop is None
+    assert _state(hass).cool_window_from is not None
+    with pytest.raises(ServiceValidationError, match="a few minutes ago"):
+        await hass.services.async_call(
+            "button", "press", {ATTR_ENTITY_ID: RESUME}, blocking=True
+        )
+    assert _commands(client) == []
+
+
+async def test_two_cached_reports_in_a_row_drop_nothing(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # The newest report shows program 3 running. Two reads then return
+    # cached reports, two minutes and one minute older, the second reading
+    # idle from before the run: it is older than the newest seen too
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 3)
+    newest = _state(hass).pending_report
+    client.report_age_ms = 121_000
+    await _poll(hass, entry)
+    client.state.update({"ifs2": "0", "ifs4": "0"})
+    client.report_age_ms = 62_000
+    await _poll(hass, entry)
+    assert newest - 120_000 < client.clock_ms - 62_000 < newest
+    assert _state(hass).pending_stop == ENABLE_NOW
+    assert _state(hass).pending_newest == newest
+    client.state.update({"ifs2": "3", "ifs4": "2850"})
+    client.report_age_ms = 0
+    await _minutes(hass, entry, client, 7)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_a_break_seen_as_the_stop_is_dropped_starts_the_window_again(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # Reports stop from minute 4 to minute 10, and the first one after
+    # shows program 1 running: the stop for program 3 is dropped on it.
+    # The heater was not watched for six minutes all the same, so a Resume
+    # right after is refused, though the window from the heater-off is over
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 4)
+    client.clock_ms += 6 * MINUTE
+    client.state.update({"ifs2": "1", "ifs4": "1800"})
+    await _poll(hass, entry)
+    assert _state(hass).pending_stop is None
+    assert _state(hass).cool_window_from == client.clock_ms
+    with pytest.raises(ServiceValidationError, match="a few minutes ago"):
+        await hass.services.async_call(
+            "button", "press", {ATTR_ENTITY_ID: RESUME}, blocking=True
+        )
+    assert _commands(client) == []
+
+
+async def test_a_window_that_started_again_is_saved(
+    hass: HomeAssistant, client: FieldPump, hass_storage: dict[str, Any]
+) -> None:
+    # The watch broke at minute 10 and the stop was then dropped by Resume
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 4)
+    client.clock_ms += 6 * MINUTE
+    await _poll(hass, entry)
+    broke = client.clock_ms
+    with pytest.raises(ServiceValidationError, match="a few minutes ago"):
+        await hass.services.async_call(
+            "button", "press", {ATTR_ENTITY_ID: RESUME}, blocking=True
+        )
+    await hass.async_block_till_done()
+    saved = hass_storage["pentair_cloud.pump_run"]["data"][INTELLICONNECT_ID]
+    assert saved["cool_window_from"] == broke
+    assert saved["pending_stop"] is None
+
+
+async def test_a_saved_window_still_refuses_a_stop_after_a_restart(
+    hass: HomeAssistant, client: FieldPump, hass_storage: dict[str, Any]
+) -> None:
+    # Saved a minute ago, with the heater-off itself long past and no stop
+    # waiting: a Resume after the restart is refused for the rest of it
+    hass_storage["pentair_cloud.pump_run"] = {
+        "version": 1,
+        "key": "pentair_cloud.pump_run",
+        "data": {
+            INTELLICONNECT_ID: {
+                "heater_off_at": client.clock_ms - 11 * MINUTE,
+                "cool_window_from": client.clock_ms - MINUTE,
+            }
+        },
+    }
+    client.state.update({"htd1": "0", "htd14": "0"})
+    await setup_integration(hass, client)
+    assert _state(hass).cool_window_from is not None
+    with pytest.raises(ServiceValidationError, match="a few minutes ago"):
+        await hass.services.async_call(
+            "button", "press", {ATTR_ENTITY_ID: RESUME}, blocking=True
+        )
+    assert _commands(client) == []
+
+
+async def test_a_cached_reports_count_does_not_hide_a_rise(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # Counts 240 then 180 on current reports. A cached report then reads
+    # 240 again, and the next current one 210: up from 180, a heater cycle
+    # nobody saw, though down from the cached 240. The wait starts again
+    entry = await _heater_stop(hass, client)
+    client.state["htd14"] = "240"
+    await _minutes(hass, entry, client, 1)
+    client.state["htd14"] = "180"
+    await _minutes(hass, entry, client, 1)
+    client.report_age_ms = 61_000
+    client.state["htd14"] = "240"
+    await _poll(hass, entry)
+    assert _state(hass).pending_count == 180
+    client.report_age_ms = 0
+    client.state["htd14"] = "210"
+    client.clock_ms += MINUTE
+    await _poll(hass, entry)
+    assert _state(hass).heater_cool_from == client.clock_ms
+
+
+async def test_a_break_seen_as_the_stop_is_given_up_starts_the_window_again(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # Reports stop at minute 4 and come back at minute 31, past the half
+    # hour: the stop is given up on that report. The heater was not watched
+    # meanwhile, so a Resume right after is refused
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 4)
+    client.clock_ms += 27 * MINUTE
+    await _poll(hass, entry)
+    assert _state(hass).pending_stop is None
+    assert _state(hass).cool_window_from == client.clock_ms
+    with pytest.raises(ServiceValidationError, match="a few minutes ago"):
+        await hass.services.async_call(
+            "button", "press", {ATTR_ENTITY_ID: RESUME}, blocking=True
+        )
+    assert _commands(client) == []
+
+
+async def test_a_program_speed_writes_read_is_watched_though_refused_for_its_speed(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # The program's speed type can't be read, which refuses the write by
+    # itself. The caller's check still sees the read: with the heater on in
+    # it, the waiting stop is dropped
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 4)
+    wrote: dict[str, Any] = {}
+
+    async def capture(*args: Any, **kwargs: Any) -> None:
+        wrote["write"] = args[3]
+
+    coordinator = entry.runtime_data.device_coordinators[0]
+    with patch.object(pump_control, "async_set_field", capture):
+        await pump_control.async_set_program_speed(
+            hass,
+            coordinator,
+            PumpProgram(1, speed="ifd4", set_type="ifd22"),
+            2000,
+            unless=pump_run_control.speed_write_blocker(hass, INTELLICONNECT_ID),
+        )
+    client.state["htd1"] = "1"
+    client.clock_ms += 30_000
+    device = client.get_device(INTELLICONNECT_ID)["data"]
+    device["fields"].pop("ifd22", None)
+    assert "speed type" in wrote["write"].blocker(device)
+    assert _state(hass).pending_stop is None
+
+
+async def test_a_cached_report_read_first_after_the_stop_is_queued_decides_nothing(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # The very first poll after the heater-off returns a cached report
+    # from a minute before, reading idle
+    entry = await _heater_stop(hass, client)
+    newest = _state(hass).pending_newest
+    assert newest is not None
+    client.state.update({"ifs2": "0", "ifs4": "0"})
+    client.report_age_ms = 61_000
+    await _poll(hass, entry)
+    assert client.clock_ms - 61_000 < newest
+    assert _state(hass).pending_stop == ENABLE_NOW
+    client.state.update({"ifs2": "3", "ifs4": "2850"})
+    client.report_age_ms = 0
+    await _minutes(hass, entry, client, 7)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_a_cached_report_read_first_after_a_restart_decides_nothing(
+    hass: HomeAssistant, client: FieldPump, hass_storage: dict[str, Any]
+) -> None:
+    # A stop for program 3 was waiting when Home Assistant stopped. The
+    # first report read after the restart is a cached one from before the
+    # newest saved, reading idle
+    client.state.update({"htd1": "0", "htd14": "0", "ifs2": "0", "ifs4": "0"})
+    client.report_age_ms = 61_000
+    hass_storage["pentair_cloud.pump_run"] = {
+        "version": 1,
+        "key": "pentair_cloud.pump_run",
+        "data": {
+            INTELLICONNECT_ID: {
+                "heater_off_at": client.clock_ms - 2 * MINUTE,
+                "pending_stop": ENABLE_NOW,
+                "pending_asked": client.clock_ms - 2 * MINUTE,
+                "pending_program": 3,
+                "pending_newest": client.clock_ms - 5_000,
+            }
+        },
+    }
+    entry = await setup_integration(hass, client)
+    await _poll(hass, entry)
+    assert _state(hass).pending_stop == ENABLE_NOW
+    client.state.update({"ifs2": "3", "ifs4": "2850"})
+    client.report_age_ms = 0
+    await _minutes(hass, entry, client, 7)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_the_newest_report_seen_is_saved_with_the_waiting_stop(
+    hass: HomeAssistant, client: FieldPump, hass_storage: dict[str, Any]
+) -> None:
+    await _heater_stop(hass, client)
+    await hass.async_block_till_done()
+    saved = hass_storage["pentair_cloud.pump_run"]["data"][INTELLICONNECT_ID]
+    assert saved["pending_stop"] == ENABLE_NOW
+    assert saved["pending_newest"] == _state(hass).pending_newest is not None
+
+
+async def test_a_stop_is_refused_soon_after_the_heater_was_seen_on(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # The heater runs, and is turned off in the app. The count still reads
+    # 0, as it can for the first minutes. A stop a minute later is refused,
+    # with no stop waiting and no heater-off of Home Assistant's own
+    client.state.update({"htd1": "1", "htd14": "0"})
+    entry = await setup_integration(hass, client)
+    await _minutes(hass, entry, client, 2)
+    seen = _state(hass).heater_seen_on
+    assert seen == client.clock_ms
+    client.state["htd1"] = "0"
+    await _minutes(hass, entry, client, 1)
+    assert _state(hass).heater_seen_on == seen
+    with pytest.raises(ServiceValidationError, match="a few minutes ago"):
+        await _switch(hass, QUICK_CLEAN, False)
+    blocker = pump_run_control.speed_write_blocker(hass, INTELLICONNECT_ID)
+    device = entry.runtime_data.device_coordinators[0].data["data"]
+    assert "cool-down needs" in blocker(device)
+    assert _commands(client) == []
+    assert client.state["htd1"] == "0"
+    # Once the window from the last read of it on is over, it goes through
+    await _walk(hass, entry, client, seen + HEATER_COOL_WINDOW * 1000 + 1000)
+    await _switch(hass, QUICK_CLEAN, False)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_a_stop_dropped_for_the_heater_on_again_leaves_a_window(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # The stop waits ten minutes on a count that can't be read, past the
+    # window from the heater-off. Then the heater reads on, which drops it,
+    # and a minute later off with the count at 0. A Resume then is refused
+    entry = await _heater_stop(hass, client)
+    client.state["htd14"] = "?"
+    await _minutes(hass, entry, client, 10)
+    assert _state(hass).pending_stop == ENABLE_NOW
+    client.state.update({"htd1": "1", "htd14": "0"})
+    await _minutes(hass, entry, client, 1)
+    assert _state(hass).pending_stop is None
+    client.state["htd1"] = "0"
+    await _minutes(hass, entry, client, 1)
+    with pytest.raises(ServiceValidationError, match="a few minutes ago"):
+        await hass.services.async_call(
+            "button", "press", {ATTR_ENTITY_ID: RESUME}, blocking=True
+        )
+    assert _commands(client) == []
+
+
+async def test_the_heater_read_on_by_a_commands_own_reads_is_noted(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # The heater comes on while a start is being confirmed, and is turned
+    # off in the app before any poll. Only the start's own reads saw it on.
+    # A stop right after, with the count at 0, is refused all the same
+    client.state.update({"ifs2": "0", "ifs4": "0", "htd1": "0", "htd14": "0"})
+    await setup_integration(hass, client)
+    client.delay = 3
+    client._effects.append((client.read_count + 2, {"htd1": "1"}))
+    await _switch(hass, QUICK_CLEAN, True)
+    assert client.state["htd1"] == "1"
+    assert _state(hass).heater_seen_on is not None
+    client.state["htd1"] = "0"
+    with pytest.raises(ServiceValidationError, match="a few minutes ago"):
+        await _switch(hass, QUICK_CLEAN, False)
+    assert _commands(client) == ["3"]
+
+
+async def test_the_heater_read_on_at_setup_is_noted(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # The first report, read before any poll, shows the heater on. It is
+    # turned off in the app and a stop asked for before the next poll
+    client.state.update({"htd1": "1", "htd14": "0"})
+    await setup_integration(hass, client)
+    assert _state(hass).heater_seen_on is not None
+    client.state["htd1"] = "0"
+    with pytest.raises(ServiceValidationError, match="a few minutes ago"):
+        await _switch(hass, QUICK_CLEAN, False)
+    assert _commands(client) == []
+
+
+async def test_a_waiting_stop_is_given_up_while_reports_stay_stale(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # The device stops reporting: its last report goes stale and stays so.
+    # The stop is still given up at the half hour, and a stop asked for
+    # when reports come back is refused, the heater not having been watched
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 2)
+    for minute in range(3, 32):
+        client.report_age_ms = (minute - 2) * MINUTE
+        await _minutes(hass, entry, client, 1)
+    assert _state(hass).pending_stop is None
+    assert _commands(client) == []
+    # Reports come back (one poll, so the button is available again)
+    client.report_age_ms = 0
+    await _poll(hass, entry)
+    with pytest.raises(ServiceValidationError, match="a few minutes ago"):
+        await hass.services.async_call(
+            "button", "press", {ATTR_ENTITY_ID: RESUME}, blocking=True
+        )
+    assert _commands(client) == []
+
+
+async def test_the_report_read_at_setup_can_end_a_restored_stops_run(
+    hass: HomeAssistant, client: FieldPump, hass_storage: dict[str, Any]
+) -> None:
+    # A stop for program 3 was waiting when Home Assistant stopped. The
+    # report read at setup shows program 1 running, so that run is over.
+    # Program 3 is then started in the app before the first poll: it is a
+    # new run, and is not stopped
+    client.state.update({"htd1": "0", "htd14": "0", "ifs2": "1", "ifs4": "1800"})
+    hass_storage["pentair_cloud.pump_run"] = {
+        "version": 1,
+        "key": "pentair_cloud.pump_run",
+        "data": {
+            INTELLICONNECT_ID: {
+                "heater_off_at": client.clock_ms - 2 * MINUTE,
+                "pending_stop": ENABLE_NOW,
+                "pending_asked": client.clock_ms - 2 * MINUTE,
+                "pending_program": 3,
+            }
+        },
+    }
+    entry = await setup_integration(hass, client)
+    assert _state(hass).pending_stop is None
+    client.state.update({"ifs2": "3", "ifs4": "2850"})
+    await _minutes(hass, entry, client, 8)
+    assert _commands(client) == []
+
+
+async def test_the_heater_read_on_while_a_command_runs_drops_the_waiting_stop(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # Another command holds the lock when a report shows the heater on, and
+    # the heater reads off again by the next. The stop is dropped on that
+    # report all the same: it is watched, though nothing is sent on it
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 4)
+    state = _state(hass)
+    await state.lock.acquire()
+    try:
+        client.state["htd1"] = "1"
+        await _poll(hass, entry)
+        assert state.pending_stop is None
+    finally:
+        state.lock.release()
+    client.state["htd1"] = "0"
+    await _minutes(hass, entry, client, 1)
+    await _minutes(hass, entry, client, 8)
+    assert _commands(client) == []
+
+
+async def test_the_heater_read_on_while_a_command_runs_is_told_without_a_clock(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # As above, with Home Assistant's clock put back an hour meanwhile: the
+    # read is counted, not timed
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 4)
+    state = _state(hass)
+    back = lambda: client.clock_ms - 3_600_000
+    with (
+        patch.object(pump_run_control, "_now_ms", back),
+        patch.object(relay_control, "_now_ms", back),
+    ):
+        await state.lock.acquire()
+        try:
+            client.state["htd1"] = "1"
+            await _poll(hass, entry)
+        finally:
+            state.lock.release()
+        client.state["htd1"] = "0"
+        await _minutes(hass, entry, client, 1)
+        assert state.pending_stop is None
+    assert _commands(client) == []
+
+
+async def test_a_break_in_the_watch_seen_while_a_command_runs_starts_the_wait_again(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # At 4.5 minutes a report can't read the heater's mode, while another
+    # command holds the lock. The wait starts again from it all the same,
+    # so the stop does not go out at five minutes
+    entry = await _heater_stop(hass, client)
+    state = _state(hass)
+    first = state.heater_cool_from
+    await _walk(hass, entry, client, first + 4 * MINUTE)
+    await state.lock.acquire()
+    try:
+        client.state["htd1"] = "?"
+        client.clock_ms += 30_000
+        await _poll(hass, entry)
+    finally:
+        state.lock.release()
+    client.state["htd1"] = "0"
+    await _minutes(hass, entry, client, 1)
+    again = state.heater_cool_from
+    assert again > first + 4 * MINUTE
+    await _walk(hass, entry, client, again + 5 * MINUTE - 1)
+    assert _commands(client) == []
+    await _minutes(hass, entry, client, 2)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_the_newest_report_seen_is_saved_as_it_moves(
+    hass: HomeAssistant, client: FieldPump, hass_storage: dict[str, Any]
+) -> None:
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 3)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    newest = _state(hass).pending_newest
+    assert newest >= client.clock_ms - 5_000
+    assert _saved(hass_storage)["pending_newest"] == newest
+
+
+async def test_a_waited_stop_ends_a_window_that_had_started_again(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # The watch breaks once (a count that rises), the wait starts again and
+    # the stop goes out at its end. A program started and stopped a minute
+    # later is not refused for the window from that break
+    entry = await _heater_stop(hass, client)
+    await _minutes(hass, entry, client, 1)
+    client.state["htd14"] = "120"
+    await _minutes(hass, entry, client, 1)
+    assert _state(hass).cool_window_from is not None
+    client.state["htd14"] = "0"
+    await _minutes(hass, entry, client, 7)
+    assert _commands(client) == ["6", "5"]
+    assert _state(hass).cool_window_from is None
+    await _switch(hass, QUICK_CLEAN, True)
+    await _minutes(hass, entry, client, 1)
+    await _switch(hass, QUICK_CLEAN, False)
+    assert _commands(client) == ["6", "5", "3", "6", "5"]
+
+
+async def test_the_earliest_a_waiting_stop_can_go_is_not_guessed(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    await _heater_stop(hass, client)
+    state = _state(hass)
+    asked, earliest = pump_run_control.pending_stop(hass, INTELLICONNECT_ID)
+    assert earliest == state.heater_cool_from + 5 * MINUTE
+    # No start for the wait yet, as after a restart with no report read
+    state.heater_cool_from = None
+    assert pump_run_control.pending_stop(hass, INTELLICONNECT_ID) == (asked, None)
+
+
+# An override shown in place of the program (menu 9, as when the heater fires)
+
+DAILY_SKIM = "switch.pool_program_2_daily_skim"
+FIRING = {"ifs2": "9", "ifs4": "3075", "htd1": "3", "htd14": "0"}
+
+
+async def test_a_program_switch_stays_on_while_an_override_is_shown(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await setup_integration(hass, client)
+    assert hass.states.get(QUICK_CLEAN).state == "on"
+    client.state.update(FIRING)
+    await _poll(hass, entry)
+    assert _state(hass).last_program == 3
+    assert hass.states.get(QUICK_CLEAN).state == "on"
+    assert hass.states.get(DAILY_SKIM).state == "off"
+    # The program shows again once the override ends
+    client.state.update({"ifs2": "3", "ifs4": "2850", "htd1": "0"})
+    await _poll(hass, entry)
+    assert hass.states.get(QUICK_CLEAN).state == "on"
+
+
+async def test_the_switch_stops_its_program_under_an_override_with_the_heater_on(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await setup_integration(hass, client)
+    client.state.update(FIRING)
+    await _poll(hass, entry)
+    await _switch(hass, QUICK_CLEAN, False)
+    assert _other_writes(client) == [{"htd1": "0"}]
+    assert _commands(client) == []
+    state = _state(hass)
+    assert state.pending_stop == ENABLE_NOW
+    assert state.pending_program == 3
+    # Still on while the override is shown over it, and once it shows again
+    await _poll(hass, entry)
+    assert hass.states.get(QUICK_CLEAN).state == "on"
+    client.state.update({"ifs2": "3", "ifs4": "2850"})
+    await _minutes(hass, entry, client, 7)
+    assert _commands(client) == ["6", "5"]
+
+
+async def test_another_programs_switch_does_nothing_under_an_override(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await setup_integration(hass, client)
+    client.state.update(FIRING)
+    await _poll(hass, entry)
+    await _switch(hass, DAILY_SKIM, False)
+    assert client.writes == []
+    assert _state(hass).pending_stop is None
+
+
+async def test_a_program_not_seen_before_the_override_reads_off(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # Home Assistant started while the override was already shown: which
+    # program is under it is not known, so no switch claims it
+    client.state.update(FIRING)
+    entry = await setup_integration(hass, client)
+    await _poll(hass, entry)
+    assert _state(hass).last_program is None
+    assert hass.states.get(QUICK_CLEAN).state == "off"
+    await _switch(hass, QUICK_CLEAN, False)
+    assert client.writes == []
+
+
+async def test_an_idle_pump_between_forgets_the_program(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await setup_integration(hass, client)
+    client.state.update({"ifs2": "0", "ifs4": "0"})
+    await _poll(hass, entry)
+    assert _state(hass).last_program is None
+    client.state.update(FIRING)
+    await _poll(hass, entry)
+    assert hass.states.get(QUICK_CLEAN).state == "off"
+
+
+async def test_an_override_at_no_speed_or_disabled_shows_no_program(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await setup_integration(hass, client)
+    client.state.update({**FIRING, "ifs4": "0"})
+    await _poll(hass, entry)
+    assert hass.states.get(QUICK_CLEAN).state == "off"
+    assert _state(hass).last_program is None
+
+
+async def test_an_older_report_drops_the_program_under_an_override(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await setup_integration(hass, client)
+    client.state.update(FIRING)
+    await _poll(hass, entry)
+    assert hass.states.get(QUICK_CLEAN).state == "on"
+    # A cached report, from before the one just read
+    client.report_age_ms = 60_000
+    await _poll(hass, entry)
+    assert _state(hass).last_program is None
+    assert hass.states.get(QUICK_CLEAN).state == "off"
+
+
+async def test_turning_on_the_program_under_an_override_still_sends_its_start(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # The program remembered may be out of date (another started in the
+    # app, unseen), so the start is not skipped
+    entry = await setup_integration(hass, client)
+    client.state.update(FIRING)
+    await _poll(hass, entry)
+    client.ignore.add("3")
+    with pytest.raises(HomeAssistantError, match="did not confirm"):
+        await _switch(hass, QUICK_CLEAN, True)
+    assert _commands(client) == ["3"]
+    # Its own start being unconfirmed doesn't hide it
+    await _poll(hass, entry)
+    assert hass.states.get(QUICK_CLEAN).state == "on"
+
+
+def test_an_override_counts_only_enabled_and_turning() -> None:
+    from custom_components.pentair_cloud.pump_run import overridden
+
+    on = {"ifs1": "10", "ifs2": "9", "ifs4": "3075"}
+    assert overridden(on)
+    assert not overridden({**on, "ifs1": "4"})
+    assert not overridden({**on, "ifs4": "0"})
+    assert not overridden({**on, "ifs2": "3"})
+    assert not overridden({**on, "ifs4": "?"})
+
+
+async def test_a_start_sent_under_an_override_forgets_the_program_under_it(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # The start may take effect under the override, where no report shows
+    # it: which program runs there is no longer known
+    entry = await setup_integration(hass, client)
+    client.state.update(FIRING)
+    await _poll(hass, entry)
+    client.ignore.add("2")
+    with pytest.raises(HomeAssistantError, match="did not confirm"):
+        await _switch(hass, DAILY_SKIM, True)
+    assert _commands(client) == ["2"]
+    assert _state(hass).unconfirmed == "2"
+    await _poll(hass, entry)
+    assert hass.states.get(QUICK_CLEAN).state == "off"
+    client.writes.clear()
+    await _switch(hass, QUICK_CLEAN, False)
+    assert client.writes == []
+
+
+async def test_a_start_not_shown_yet_leaves_no_program_known_under_an_override(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # Program 2's start is sent while 3 runs, and reads after it still show
+    # 3. It may take effect once the override hides the program
+    entry = await setup_integration(hass, client)
+    client.ignore.add("2")
+    with pytest.raises(HomeAssistantError, match="did not confirm"):
+        await _switch(hass, DAILY_SKIM, True)
+    await _poll(hass, entry)
+    assert _state(hass).last_program is None
+    client.state.update(FIRING)
+    await _poll(hass, entry)
+    assert hass.states.get(QUICK_CLEAN).state == "off"
+    assert hass.states.get(DAILY_SKIM).state == "off"
+    # Once it shows, it is the one known
+    client.state.update({"ifs2": "2", "ifs4": "1450", "htd1": "0"})
+    await _poll(hass, entry)
+    client.state.update(FIRING)
+    await _poll(hass, entry)
+    assert hass.states.get(DAILY_SKIM).state == "on"
+    assert hass.states.get(QUICK_CLEAN).state == "off"
+
+
+async def test_a_start_the_pump_never_got_keeps_the_program_under_an_override(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await setup_integration(hass, client)
+    client.state.update(FIRING)
+    await _poll(hass, entry)
+    response = requests.Response()
+    response.status_code = 400
+    client.write_error = requests.HTTPError(response=response)
+    with pytest.raises(HomeAssistantError, match="nothing changed"):
+        await _switch(hass, DAILY_SKIM, True)
+    client.write_error = None
+    await _poll(hass, entry)
+    assert _state(hass).last_program == 3
+    assert hass.states.get(QUICK_CLEAN).state == "on"
+
+
+async def test_a_start_taken_as_dropped_lets_the_program_be_known_again(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await setup_integration(hass, client)
+    client.ignore.add("2")
+    with pytest.raises(HomeAssistantError, match="did not confirm"):
+        await _switch(hass, DAILY_SKIM, True)
+    await _minutes(hass, entry, client, 5)
+    assert _state(hass).last_program is None
+    # Taken as dropped 15 minutes after it was sent, like any command
+    await _minutes(hass, entry, client, 12)
+    assert _state(hass).unconfirmed is None
+    assert _state(hass).last_program == 3
+    client.state.update(FIRING)
+    await _poll(hass, entry)
+    assert hass.states.get(QUICK_CLEAN).state == "on"
+
+
+async def test_a_stop_that_shows_lets_a_later_program_be_known(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await setup_integration(hass, client)
+    client.ignore.add("2")
+    with pytest.raises(HomeAssistantError, match="did not confirm"):
+        await _switch(hass, DAILY_SKIM, True)
+    await _poll(hass, entry)
+    await hass.services.async_call(
+        "button", "press", {ATTR_ENTITY_ID: RESUME}, blocking=True
+    )
+    assert _commands(client) == ["2", "6", "5"]
+    # A program a schedule then starts is known through an override
+    client.state.update({"ifs2": "3", "ifs4": "2850"})
+    await _poll(hass, entry)
+    client.state.update(FIRING)
+    await _poll(hass, entry)
+    assert hass.states.get(QUICK_CLEAN).state == "on"
+
+
+async def test_an_unconfirmed_stop_or_enable_is_not_another_programs_start(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await setup_integration(hass, client)
+    client.state.update(FIRING)
+    await _poll(hass, entry)
+    state = _state(hass)
+    for command, known in (("6", True), ("5", True), ("3", True), ("2", False)):
+        state.unconfirmed = command
+        assert pump_run_control._other_start(state, 3) is not known
+    state.unconfirmed = None
+
+
+async def test_a_start_under_an_override_is_not_forgotten_when_taken_as_dropped(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # Program 2's start may have taken effect under the override. Once it
+    # is taken as dropped, program 3 is still not the one known to run
+    entry = await setup_integration(hass, client)
+    client.state.update(FIRING)
+    await _poll(hass, entry)
+    client.ignore.add("2")
+    with pytest.raises(HomeAssistantError, match="did not confirm"):
+        await _switch(hass, DAILY_SKIM, True)
+    await _minutes(hass, entry, client, 17)
+    assert _state(hass).unconfirmed is None
+    assert _state(hass).last_program is None
+    assert hass.states.get(QUICK_CLEAN).state == "off"
+    client.writes.clear()
+    client.ignore.add("3")
+    with pytest.raises(HomeAssistantError, match="did not confirm"):
+        await _switch(hass, QUICK_CLEAN, True)
+    assert _commands(client) == ["3"]
+
+
+async def test_the_report_a_start_expires_on_still_shows_the_program(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await setup_integration(hass, client)
+    client.ignore.add("2")
+    with pytest.raises(HomeAssistantError, match="did not confirm"):
+        await _switch(hass, DAILY_SKIM, True)
+    state = _state(hass)
+    await _poll(hass, entry)
+    while state.unconfirmed is not None:
+        assert state.last_program is None
+        await _minutes(hass, entry, client, 1)
+    # The same report that took the start as dropped shows program 3
+    assert state.last_program == 3
+
+
+async def test_a_confirmed_start_is_known_at_once_after_anothers_unconfirmed_one(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    entry = await setup_integration(hass, client)
+    client.ignore.add("2")
+    with pytest.raises(HomeAssistantError, match="did not confirm"):
+        await _switch(hass, DAILY_SKIM, True)
+    await _poll(hass, entry)
+    assert _state(hass).last_program is None
+    # Program 3's start is sent again, as the latest, and confirmed
+    await _switch(hass, QUICK_CLEAN, True)
+    assert _commands(client) == ["2", "3"]
+    assert _state(hass).unconfirmed is None
+    assert _state(hass).last_program == 3
+
+
+async def test_the_switch_goes_off_at_once_when_anothers_start_hides_its_program(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # No poll after the start times out: the switch is written again on
+    # the change to what is remembered
+    entry = await setup_integration(hass, client)
+    client.state.update(FIRING)
+    await _poll(hass, entry)
+    assert hass.states.get(QUICK_CLEAN).state == "on"
+    client.ignore.add("2")
+    with pytest.raises(HomeAssistantError, match="did not confirm"):
+        await _switch(hass, DAILY_SKIM, True)
+    await hass.async_block_till_done()
+    assert hass.states.get(QUICK_CLEAN).state == "off"
+
+
+async def test_the_switch_goes_off_while_anothers_start_waits_to_be_confirmed(
+    hass: HomeAssistant, client: FieldPump
+) -> None:
+    # Program 2's start may already run under the override while its
+    # confirmation is waited for
+    entry = await setup_integration(hass, client)
+    client.state.update(FIRING)
+    await _poll(hass, entry)
+    client.ignore.add("2")
+    seen: list[str] = []
+    read = client.get_device
+
+    def watched(device_id: str) -> dict[str, Any]:
+        if _commands(client) == ["2"]:
+            seen.append(hass.states.get(QUICK_CLEAN).state)
+        return read(device_id)
+
+    with (
+        patch.object(client, "get_device", watched),
+        pytest.raises(HomeAssistantError, match="did not confirm"),
+    ):
+        await _switch(hass, DAILY_SKIM, True)
+    # Off from the second read made after the write, not only at the end
+    assert len(seen) > 3
+    assert "on" not in seen[2:]
+    assert _state(hass).sending is None

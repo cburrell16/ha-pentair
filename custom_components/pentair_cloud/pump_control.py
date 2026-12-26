@@ -42,7 +42,8 @@ async def async_set_program_speed(
     """Set a program's speed, raising `HomeAssistantError` unless it is confirmed.
 
     `unless`, given the device as read under the program's lock, returns why
-    the write is no longer wanted, which refuses it like any blocker.
+    the write is no longer wanted, which refuses it like any blocker. It is
+    called for every such read, also one refused for another reason.
     """
     if (rpm := requested_rpm(value)) is None:
         raise ServiceValidationError(
@@ -52,6 +53,13 @@ async def async_set_program_speed(
 
     states = hass.data.setdefault(DATA_PROGRAMS, {})
     state = states.setdefault((coordinator.device_id, program.number), ProgramState())
+
+    def blocker(device: dict[str, Any]) -> str | None:
+        # `unless` sees every read, whatever else refuses the write: the
+        # caller may be watching the device through it
+        other = unless(device) if unless else None
+        return speed_blocker(program, device["fields"]) or other
+
     await async_set_field(
         hass,
         coordinator,
@@ -60,10 +68,7 @@ async def async_set_program_speed(
             key=program.speed,
             value=rpm,
             read=lambda fields: speed(program, fields),
-            blocker=lambda device: (
-                speed_blocker(program, device["fields"])
-                or (unless(device) if unless else None)
-            ),
+            blocker=blocker,
             prefix=f"Unable to set program {program.number}'s speed to {rpm} rpm",
             name=f"pump program {program.number} speed {rpm}",
         ),
